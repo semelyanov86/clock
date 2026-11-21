@@ -451,6 +451,8 @@ Go 1.25.12 (содержит security-fixes стандартной библио�
 │   ├── favqs/                # favqs.com (цитаты, англ.)
 │   ├── freedom/              # Tradernet сессия: authByLogin→SID; getUserPositions, getMarketReviews, getSecurityInfo
 │   ├── claudeusage/          # лимиты Claude (/usage): OAuth-токен → unified rate-limit заголовки
+│   ├── codexusage/           # лимиты Codex: codex app-server → account/rateLimits/read
+│   ├── antigravityusage/     # лимиты Gemini: agy --prompt /usage --output-format json
 │   ├── render/               # рендер 800×1280 → JPEG; fonts/*.ttf встроены через go:embed
 │   └── app/                  # снапшот-стор + планировщик фетчеров + кадровый цикл + пуш
 ├── reference/                # снимки реального состояния устройства
@@ -584,19 +586,24 @@ curl -s -X POST http://192.168.178.40:9000/divoom_api \
   Шаблон конфига — `.mcp.json.example`. Транзитивные npm-уязвимости устранены (`npm audit fix`).
 - **HTTP-клиенты:** таймаут + `io.LimitReader` (4 MiB) на каждом ответе; ошибки оборачиваются `%w`.
 
-### Виджет «Лимиты AI» — Claude + Codex (opt-in, 2026-06-07 / 2026-07-12)
+### Виджет «Лимиты AI» — Claude + Antigravity + Codex (opt-in, 2026-06-07 / 2026-07-12 / 2026-11-21)
 
-Опциональная 4-я страница ротации: две колонки **Claude / Codex**. Claude показывает
-**5-часовой блок** и **недельное окно**; Codex — текущие давление/ветер и недельное окно.
+Опциональная 4-я страница ротации: **три горизонтальные панели** сверху вниз — **Claude**
+(5 часов | неделя), **Antigravity · Gemini** (5 часов | неделя), **Codex** (только неделя, на всю
+ширину: у основного Codex bucket есть лишь недельное окно). Высота панелей делится поровну,
+позиции внутри счётчика (`render.usageMeter`) — доли высоты слота, поэтому раскладка
+подстраивается сама. Все счётчики показывают **израсходованную** долю (цвет: <60 % зелёный,
+<85 % жёлтый, дальше красный). (До 2026-11-21 была сетка 2×2 с карточкой «давление/ветер»
+над Codex — удалена вместе с запросом `pressure_msl` к Open-Meteo.)
 Пакет `internal/claudeusage` читает OAuth-токен
 Claude Code из `~/.claude/.credentials.json` и шлёт микро-`messages`-запрос (`max_tokens:1`,
 системный промпт Claude Code, `anthropic-beta: oauth-2025-04-20`) на `api.anthropic.com`, забирая
 заголовки `anthropic-ratelimit-unified-5h/7d-utilization` + `-reset`. **Подтверждено вживую**
 (`count_tokens` заголовки НЕ отдаёт; `messages` — отдаёт).
 
-- **Opt-in независимо:** `CLAUDE_USAGE_ENABLED=true` и/или `CODEX_USAGE_ENABLED=true`
-  (по умолчанию оба выкл). Страница появляется, если доступен хотя бы один источник; второй
-  показывает placeholder. После ошибки остаются последние успешные данные с меткой «УСТАРЕЛО».
+- **Opt-in независимо:** `CLAUDE_USAGE_ENABLED`, `CODEX_USAGE_ENABLED`, `ANTIGRAVITY_USAGE_ENABLED`
+  (по умолчанию все выкл). Страница появляется, если доступен хотя бы один источник
+  (`render.hasUsage`); остальные показывают placeholder «НЕТ ДАННЫХ». После ошибки остаются последние успешные данные с меткой «УСТАРЕЛО».
 - **«Серая зона»:** подписочный OAuth-токен вне Claude Code + недокументированные заголовки —
   могут сломаться. Каждый опрос тратит ~1 токен той же квоты, что показывает.
 - **Где креды:** токен читается на каждый опрос. **Авто-рефреш — через официальный `claude` CLI (РЕШЕНО, 2026-06-10).**
@@ -624,8 +631,21 @@ Claude Code из `~/.claude/.credentials.json` и шлёт микро-`messages`
   `HOME`, `CODEX_HOME` и writable `/home/sergey/.codex`, чтобы официальный CLI управлял auth/cache.
 - **Codex E2E:** основной bucket подтверждён через новый Go-клиент локально 2026-07-12;
   официальный app-server отдельно проверен на `sergeyem.ru` (Codex CLI 0.144.1).
-- **Погода на странице AI:** `pressure_msl` из Open-Meteo хранится в hPa, а на экране
-  переводится в мм рт. ст.; ветер переиспользует `Weather.Now.WindKmh`.
+- **Antigravity (Gemini):** `internal/antigravityusage` на каждый опрос запускает
+  `agy --prompt /usage --output-format json` (~2.5 с, **0 токенов**, `num_turns:0` — slash-команда
+  отвечает из quota-сервиса Google без модельного turn'а). Из JSON берётся
+  `command.data.groups[].buckets[]` группы Gemini (id `gemini-5h` / `gemini-weekly`, фолбэк — имя
+  группы «Gemini…»): `window` `5h` → Primary, `weekly` → Secondary, `reset_time` RFC3339.
+  ⚠️ CLI отдаёт **остаток** (`remaining_fraction`), сервис показывает **расход** = `1 − remaining`
+  (как у Claude/Codex) — т.е. «69 % осталось» в `agy` = «31 %» на экране. Дневного лимита у
+  Antigravity нет — только 5-часовой и недельный. Группа «Claude and GPT models» игнорируется.
+  stdout ≤ 1 MiB, stderr ≤ 16 KiB, `WaitDelay` 2 с (agy поднимает MCP-подпроцессы).
+- **Antigravity ENV:** `ANTIGRAVITY_USAGE_ENABLED`, `ANTIGRAVITY_BIN` (на production абсолютный
+  `/home/sergey/.local/bin/agy`), `ANTIGRAVITY_USAGE_INTERVAL` (деф. 5m). agy пишет логи/кэш в
+  `~/.gemini/antigravity-cli` (логи сам ротирует, держит 50 шт.) → в systemd нужен writable
+  `/home/sergey/.gemini` (`deploy/clock.service`). Live-тест: `ANTIGRAVITY_USAGE_LIVE=1 go test
+  -run TestFetchLive ./internal/antigravityusage/`. На `sergeyem.ru` agy 1.5.13 установлен и
+  залогинен (проверено 2026-11-21).
 - Превью: `./bin/clock --once --fake --frame 3 --out preview_ai_limits.jpg`.
 
 ## Статус
@@ -647,8 +667,8 @@ Claude Code из `~/.claude/.credentials.json` и шлёт микро-`messages`
       €11 760 + позиции, рынки, погода, новости, цитата, лимиты Claude — всё корректно.
 - [ ] **E2E устройства:** первый `task push` → запомнить `ClockId` в `DIVOOM_CLOCK_ID`;
       выставить на приборе Берлин+24ч. (изображения в часы пока НЕ отправлялись.)
-- [x] Виджет «Лимиты AI» (opt-in): Claude + основной Codex bucket, общий экран 2×2
-      (Claude 5ч/неделя, Codex погода/неделя),
+- [x] Виджет «Лимиты AI» (opt-in): Claude + Antigravity/Gemini + основной Codex bucket, три панели
+      (Claude 5ч/неделя, Gemini 5ч/неделя, Codex неделя),
       независимые partial/stale состояния и live-проверенные источники (см. подраздел выше).
 - [x] Боковая RGB-подсветка по расписанию (вкл 07:00 со случайным видом / выкл 22:30) — в сервисе,
       `AMBIENT_*` в ENV, проверено на устройстве и на сервере (2026-08-10).

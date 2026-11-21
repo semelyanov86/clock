@@ -220,20 +220,50 @@ func TestDoUsageSourcesRemainIndependent(t *testing.T) {
 	codex := model.ProviderUsage{
 		Primary: model.UsageWindow{Utilization: 0.12, Valid: true},
 	}
+	antigravity := model.ProviderUsage{
+		Secondary: model.UsageWindow{Utilization: 0.27, Valid: true},
+	}
 	a := New(config.Config{}, testLogger(), Deps{
-		Claude: fakeUsage{usage: claude},
-		Codex:  fakeUsage{usage: codex},
+		Claude:      fakeUsage{usage: claude},
+		Codex:       fakeUsage{usage: codex},
+		Antigravity: fakeUsage{usage: antigravity},
 	})
 
 	a.doClaude(context.Background())
 	a.doCodex(context.Background())
+	a.doAntigravity(context.Background())
 
 	snap := a.Snapshot(time.Now())
-	if snap.Claude.Primary.Utilization != 0.31 || snap.Codex.Primary.Utilization != 0.12 {
-		t.Fatalf("usage snapshot = Claude %+v, Codex %+v", snap.Claude, snap.Codex)
+	if snap.Claude.Primary.Utilization != 0.31 || snap.Codex.Primary.Utilization != 0.12 ||
+		snap.Antigravity.Secondary.Utilization != 0.27 {
+		t.Fatalf("usage snapshot = Claude %+v, Codex %+v, Antigravity %+v",
+			snap.Claude, snap.Codex, snap.Antigravity)
 	}
-	if snap.Claude.Stale || snap.Codex.Stale {
+	if snap.Claude.Stale || snap.Codex.Stale || snap.Antigravity.Stale {
 		t.Fatal("successful usage fetch must not be stale")
+	}
+}
+
+func TestDoAntigravityFailureMarksPreviousValueStale(t *testing.T) {
+	t.Parallel()
+
+	usage := model.ProviderUsage{
+		Primary: model.UsageWindow{Utilization: 0.05, Valid: true},
+	}
+	a := New(config.Config{}, testLogger(), Deps{Antigravity: fakeUsage{usage: usage}})
+	a.doAntigravity(context.Background())
+	a.deps.Antigravity = fakeUsage{err: errors.New("quota service unavailable")}
+	a.doAntigravity(context.Background())
+
+	got := a.Snapshot(time.Now()).Antigravity
+	if !got.Available() || !got.Stale || got.Primary.Utilization != 0.05 {
+		t.Fatalf("Antigravity usage after error = %+v, want last valid data marked stale", got)
+	}
+
+	a.deps.Antigravity = fakeUsage{usage: usage}
+	a.doAntigravity(context.Background())
+	if a.Snapshot(time.Now()).Antigravity.Stale {
+		t.Error("a successful refresh must clear the stale flag")
 	}
 }
 

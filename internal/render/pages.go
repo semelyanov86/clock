@@ -220,131 +220,136 @@ func (r *Renderer) fxTile(dc *gg.Context, x, y, w, h float64, fx model.Instrumen
 	r.chip(dc, deltaArrow(fx.Delta)+" "+formatPct(fx.Delta), x+16, y+h-28, 0, 19, deltaColor(fx.Delta))
 }
 
-// pageAILimits shows Claude limits beside Codex weather and weekly usage. A
-// missing provider can show a placeholder without hiding fresh data from the
-// other one.
-func (r *Renderer) pageAILimits(dc *gg.Context, snap model.Snapshot, area rect) {
-	y := r.sectionTitle(dc, area, "ЛИМИТЫ AI") + 8
-	const columnGap = 16
-	columnW := (area.w - columnGap) / 2
-	columnH := area.y + area.h - y
-	claudeArea := rect{x: area.x, y: y, w: columnW, h: columnH}
-	codexArea := rect{x: area.x + columnW + columnGap, y: y, w: columnW, h: columnH}
+// usageSlot is one rate-limit window shown in a provider panel.
+type usageSlot struct {
+	title  string
+	window model.UsageWindow
+}
 
-	r.claudeColumn(dc, claudeArea, snap)
-	r.codexColumn(dc, codexArea, snap)
+// usageProvider is one provider panel on the AI-limits page: the brand name, an
+// optional qualifier after it, the provider's freshness state, and the windows
+// laid out left to right.
+type usageProvider struct {
+	name  string
+	sub   string
+	usage model.ProviderUsage
+	slots []usageSlot
 }
 
 const (
-	usageColumnHeaderH = 48
-	usageCardGap       = 16
+	usagePanelGap     = 18
+	usagePanelHeaderH = 58
+	usagePanelPadX    = 24
 )
 
-func (r *Renderer) claudeColumn(dc *gg.Context, area rect, snap model.Snapshot) {
-	usage := snap.Claude
+// pageAILimits stacks one panel per AI provider. Claude and Antigravity
+// (Gemini) show their 5-hour and weekly windows side by side; Codex exposes only
+// a weekly window, which spans the full panel width. A provider without data
+// shows placeholders without hiding fresh data from the others.
+func (r *Renderer) pageAILimits(dc *gg.Context, snap model.Snapshot, area rect) {
+	y := r.sectionTitle(dc, area, "ЛИМИТЫ AI")
+	providers := []usageProvider{
+		{name: "CLAUDE", usage: snap.Claude, slots: []usageSlot{
+			{title: "5 ЧАСОВ", window: snap.Claude.Primary},
+			{title: "НЕДЕЛЯ", window: snap.Claude.Secondary},
+		}},
+		{name: "ANTIGRAVITY", sub: "GEMINI", usage: snap.Antigravity, slots: []usageSlot{
+			{title: "5 ЧАСОВ", window: snap.Antigravity.Primary},
+			{title: "НЕДЕЛЯ", window: snap.Antigravity.Secondary},
+		}},
+		{name: "CODEX", usage: snap.Codex, slots: []usageSlot{
+			{title: "НЕДЕЛЯ", window: snap.Codex.Secondary},
+		}},
+	}
+
+	n := float64(len(providers))
+	h := (area.y + area.h - y - usagePanelGap*(n-1)) / n
 	now := snap.Generated.In(r.loc)
-	r.usageColumnHeader(dc, area, "CLAUDE", usage)
-	primary, secondary := usageColumnCards(area)
-	r.usageGauge(dc, primary.x, primary.y, primary.w, primary.h, "5 ЧАСОВ", usage.Primary, now)
-	r.usageGauge(dc, secondary.x, secondary.y, secondary.w, secondary.h, "НЕДЕЛЯ", usage.Secondary, now)
-}
-
-func (r *Renderer) codexColumn(dc *gg.Context, area rect, snap model.Snapshot) {
-	usage := snap.Codex
-	now := snap.Generated.In(r.loc)
-	r.usageColumnHeader(dc, area, "CODEX", usage)
-	weather, weekly := usageColumnCards(area)
-	r.weatherCard(dc, weather, snap.Weather.Now)
-	r.usageGauge(dc, weekly.x, weekly.y, weekly.w, weekly.h, "НЕДЕЛЯ", usage.Secondary, now)
-}
-
-func usageColumnCards(area rect) (rect, rect) {
-	cardY := area.y + usageColumnHeaderH
-	cardH := (area.h - usageColumnHeaderH - usageCardGap) / 2
-	primary := rect{x: area.x, y: cardY, w: area.w, h: cardH}
-	secondary := rect{x: area.x, y: cardY + cardH + usageCardGap, w: area.w, h: cardH}
-	return primary, secondary
-}
-
-func (r *Renderer) usageColumnHeader(
-	dc *gg.Context,
-	area rect,
-	provider string,
-	usage model.ProviderUsage,
-) {
-	r.text(dc, provider, area.x+2, area.y+21, 0, fontBold, 26, theme.accent)
-	switch {
-	case usage.Stale:
-		r.chip(dc, "УСТАРЕЛО", area.x+area.w-2, area.y+21, 1, 14, theme.accent2)
-	case usage.Available() && !usage.Updated.IsZero():
-		updated := usage.Updated.In(r.loc).Format("15:04")
-		r.text(dc, updated, area.x+area.w-2, area.y+21, 1, fontMono, 17, theme.faint)
+	for i, p := range providers {
+		panel := rect{x: area.x, y: y + float64(i)*(h+usagePanelGap), w: area.w, h: h}
+		r.usagePanel(dc, panel, p, now)
 	}
 }
 
-func (r *Renderer) weatherCard(dc *gg.Context, area rect, weather model.WeatherNow) {
+// usagePanel draws one provider: a header row (name, freshness) over a row of
+// equal-width meters separated by hairlines.
+func (r *Renderer) usagePanel(dc *gg.Context, area rect, p usageProvider, now time.Time) {
 	fillPanel(dc, area.x, area.y, area.w, area.h, 18)
-	r.text(dc, "ПОГОДА", area.x+22, area.y+34, 0, fontBold, 20, theme.muted)
-	pressure, wind, valid := weatherCardValues(weather)
-	if valid {
-		drawWeatherIcon(dc, area.x+area.w-38, area.y+35, 36, weather.Code)
-	}
+	r.usagePanelHeader(dc, area, p)
 
+	top := area.y + usagePanelHeaderH
 	dc.SetHexColor(theme.strokeSoft)
 	dc.SetLineWidth(1.5)
-	dc.DrawLine(area.x+22, area.y+66, area.x+area.w-22, area.y+66)
-	dc.DrawLine(area.x+22, area.y+area.h*0.58, area.x+area.w-22, area.y+area.h*0.58)
+	dc.DrawLine(area.x+usagePanelPadX, top, area.x+area.w-usagePanelPadX, top)
 	dc.Stroke()
 
-	r.text(dc, "ДАВЛЕНИЕ", area.x+22, area.y+98, 0, fontBold, 17, theme.faint)
-	pressureSize := r.fitSize(dc, pressure, fontBold, 38, 26, area.w-44)
-	r.text(dc, pressure, area.x+22, area.y+143, 0, fontBold, pressureSize, theme.accent2)
-
-	windY := area.y + area.h*0.58
-	r.text(dc, "ВЕТЕР", area.x+22, windY+34, 0, fontBold, 17, theme.faint)
-	windSize := r.fitSize(dc, wind, fontBold, 38, 26, area.w-44)
-	r.text(dc, wind, area.x+22, windY+80, 0, fontBold, windSize, theme.accent)
-}
-
-func weatherCardValues(weather model.WeatherNow) (string, string, bool) {
-	if weather.PressureHPa <= 0 {
-		return "—", "—", false
+	slotW := area.w / float64(len(p.slots))
+	for i, s := range p.slots {
+		slot := rect{x: area.x + float64(i)*slotW, y: top, w: slotW, h: area.y + area.h - top}
+		if i > 0 {
+			dc.SetHexColor(theme.strokeSoft)
+			dc.SetLineWidth(1.5)
+			dc.DrawLine(slot.x, slot.y+18, slot.x, slot.y+slot.h-18)
+			dc.Stroke()
+		}
+		r.usageMeter(dc, slot, s.title, s.window, now)
 	}
-	return formatPressure(weather.PressureHPa), formatWind(weather.WindKmh), true
 }
 
-func formatPressure(hPa float64) string {
-	if hPa <= 0 {
-		return "—"
+// usagePanelHeader draws the provider name (plus its muted qualifier) on the
+// left and the last refresh time, or a stale marker, on the right.
+func (r *Renderer) usagePanelHeader(dc *gg.Context, area rect, p usageProvider) {
+	x := area.x + usagePanelPadX
+	yc := area.y + usagePanelHeaderH/2 + 1
+	r.text(dc, p.name, x, yc, 0, fontBold, 24, theme.accent)
+	if p.sub != "" {
+		subX := x + r.measure(dc, p.name, fontBold, 24) + 14
+		r.text(dc, p.sub, subX, yc+1, 0, fontBold, 18, theme.muted)
 	}
-	const hPaToMmHg = 0.750061683
-	return strconv.Itoa(int(math.Round(hPa*hPaToMmHg))) + " мм рт. ст."
+
+	right := area.x + area.w - usagePanelPadX
+	switch {
+	case p.usage.Stale:
+		r.chip(dc, "УСТАРЕЛО", right, yc, 1, 14, theme.accent2)
+	case p.usage.Available() && !p.usage.Updated.IsZero():
+		updated := p.usage.Updated.In(r.loc).Format("15:04")
+		r.text(dc, updated, right, yc, 1, fontMono, 17, theme.faint)
+	}
 }
 
-// usageGauge draws one compact rate-limit card: title, percentage, progress bar,
-// and reset countdown. Invalid windows render a placeholder rather than 0%.
-func (r *Renderer) usageGauge(dc *gg.Context, x, y, w, h float64, title string, win model.UsageWindow, now time.Time) {
-	fillPanel(dc, x, y, w, h, 18)
+// usageMeter draws one rate-limit window inside a panel slot: status dot and
+// title, the consumed percentage, a progress bar, and the reset countdown.
+// Vertical positions scale with the slot so the meter fits any panel height.
+// An invalid window renders a placeholder rather than 0%.
+func (r *Renderer) usageMeter(dc *gg.Context, slot rect, title string, win model.UsageWindow, now time.Time) {
+	x := slot.x + usagePanelPadX
+	w := slot.w - 2*usagePanelPadX
+	pctY := slot.y + slot.h*0.23
+	// Measured on the rendered frame: this offset puts the 19pt title on the same
+	// baseline as the 46pt percentage, and the dot on the title's cap middle.
+	titleY := pctY + 16
+	dotY := titleY + 5
 	if !win.Valid {
-		r.text(dc, title, x+22, y+34, 0, fontBold, 20, theme.muted)
-		r.text(dc, "НЕТ ДАННЫХ", x+w/2, y+h/2+8, 0.5, fontBold, 22, theme.faint)
+		r.text(dc, title, x, titleY, 0, fontBold, 19, theme.muted)
+		r.text(dc, "НЕТ ДАННЫХ", slot.x+slot.w/2, slot.y+slot.h*0.62, 0.5, fontBold, 20, theme.faint)
 		return
 	}
 
 	col := usageColor(win.Utilization)
-
 	dc.SetHexColor(col)
-	dc.DrawCircle(x+24, y+34, 7)
+	dc.DrawCircle(x+7, dotY, 7)
 	dc.Fill()
-	r.text(dc, title, x+40, y+34, 0, fontBold, 20, theme.text)
+	r.text(dc, title, x+22, titleY, 0, fontBold, 19, theme.text)
 
-	pct := strconv.Itoa(int(math.Round(win.Utilization*100))) + "%"
-	r.text(dc, pct, x+w-20, y+50, 1, fontBold, 52, col)
+	// The bar uses the same whole percent as the label, so a 0.3% window reads
+	// "0%" over an empty track instead of showing a sliver of fill.
+	rounded := math.Round(win.Utilization * 100)
+	r.text(dc, strconv.Itoa(int(rounded))+"%", x+w, pctY, 1, fontBold, 46, col)
 
-	drawPercentageBar(dc, x+22, y+h*0.55, w-44, 22, win.Utilization, col)
+	drawPercentageBar(dc, x, slot.y+slot.h*0.55, w, 20, rounded/100, col)
 
 	if s := humanizeUntil(now, win.ResetAt); s != "" {
-		r.text(dc, s, x+22, y+h-28, 0, fontRegular, 18, theme.muted)
+		r.text(dc, s, x, slot.y+slot.h*0.84, 0, fontRegular, 17, theme.muted)
 	}
 }
 

@@ -32,6 +32,12 @@ func TestLoadValidDefaults(t *testing.T) {
 	if c.Intervals.Codex <= 0 {
 		t.Errorf("Codex interval not defaulted: %v", c.Intervals.Codex)
 	}
+	if c.HasAntigravity() {
+		t.Error("Antigravity usage should be opt-in")
+	}
+	if c.Intervals.Antigravity <= 0 {
+		t.Errorf("Antigravity interval not defaulted: %v", c.Intervals.Antigravity)
+	}
 }
 
 func TestLoadInvalidValuesAreErrors(t *testing.T) {
@@ -53,6 +59,8 @@ func TestLoadInvalidValuesAreErrors(t *testing.T) {
 		{"bad brightness hour", "BRIGHTNESS_SCHEDULE", "25:00=1"},
 		{"bad Codex enabled", "CODEX_USAGE_ENABLED", "maybe"},
 		{"non-positive Codex interval", "CODEX_USAGE_INTERVAL", "0s"},
+		{"bad Antigravity enabled", "ANTIGRAVITY_USAGE_ENABLED", "maybe"},
+		{"non-positive Antigravity interval", "ANTIGRAVITY_USAGE_INTERVAL", "0s"},
 		{"bad ambient entry", "AMBIENT_SCHEDULE", "07:00"},
 		{"bad ambient state", "AMBIENT_SCHEDULE", "07:00=maybe"},
 		{"bad ambient minute", "AMBIENT_SCHEDULE", "07:99=on"},
@@ -87,6 +95,37 @@ func TestLoadCodexUsageEnabled(t *testing.T) {
 	}
 	if c.Codex.Bin != "/home/sergey/.local/bin/codex" {
 		t.Errorf("Codex.Bin = %q", c.Codex.Bin)
+	}
+}
+
+func TestLoadAntigravityUsage(t *testing.T) {
+	tests := []struct {
+		name    string
+		enabled string
+		bin     string
+		want    bool
+		wantBin string
+	}{
+		{name: "enabled with absolute path", enabled: "true", bin: "/home/sergey/.local/bin/agy", want: true, wantBin: "/home/sergey/.local/bin/agy"},
+		{name: "blank binary falls back to PATH lookup", enabled: "true", bin: "  ", want: true, wantBin: "agy"},
+		{name: "disabled", enabled: "false", bin: "/home/sergey/.local/bin/agy", wantBin: "/home/sergey/.local/bin/agy"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("ANTIGRAVITY_USAGE_ENABLED", tt.enabled)
+			t.Setenv("ANTIGRAVITY_BIN", tt.bin)
+
+			c, err := Load()
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if c.HasAntigravity() != tt.want {
+				t.Errorf("HasAntigravity = %v, want %v", c.HasAntigravity(), tt.want)
+			}
+			if c.Antigravity.Bin != tt.wantBin {
+				t.Errorf("Antigravity.Bin = %q, want %q", c.Antigravity.Bin, tt.wantBin)
+			}
+		})
 	}
 }
 

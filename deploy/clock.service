@@ -23,7 +23,7 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=read-only
 # /var/www/clock for releases; provider homes for CLI-managed auth/cache state.
-ReadWritePaths=/var/www/clock /home/sergey/.claude /home/sergey/.codex
+ReadWritePaths=/var/www/clock /home/sergey/.claude /home/sergey/.codex /home/sergey/.gemini
 PrivateTmp=true
 ProtectKernelTunables=true
 ProtectControlGroups=true

@@ -75,15 +75,16 @@ type Device interface {
 // Deps are the wired dependencies. Source fields may be nil when their
 // credentials are absent; the app skips them and logs a warning.
 type Deps struct {
-	Weather   WeatherSource
-	Portfolio PortfolioSource
-	News      NewsSource
-	Quotes    QuoteSource
-	QuoteText QuoteTextSource
-	Claude    UsageSource
-	Codex     UsageSource
-	Renderer  Renderer
-	Device    Device
+	Weather     WeatherSource
+	Portfolio   PortfolioSource
+	News        NewsSource
+	Quotes      QuoteSource
+	QuoteText   QuoteTextSource
+	Claude      UsageSource
+	Codex       UsageSource
+	Antigravity UsageSource
+	Renderer    Renderer
+	Device      Device
 }
 
 // App is the running service.
@@ -346,6 +347,7 @@ func (a *App) refreshAll(ctx context.Context) {
 		a.doQuoteText,
 		a.doClaude,
 		a.doCodex,
+		a.doAntigravity,
 	} {
 		wg.Add(1)
 		go func(f func(context.Context)) {
@@ -365,6 +367,7 @@ func (a *App) startFetchers(ctx context.Context) {
 	go a.periodic(ctx, a.cfg.Intervals.Quote, a.doQuoteText)
 	go a.periodic(ctx, a.cfg.Intervals.Claude, a.doClaude)
 	go a.periodic(ctx, a.cfg.Intervals.Codex, a.doCodex)
+	go a.periodic(ctx, a.cfg.Intervals.Antigravity, a.doAntigravity)
 }
 
 func (a *App) periodic(ctx context.Context, interval time.Duration, fn func(context.Context)) {
@@ -597,6 +600,21 @@ func (a *App) doCodex(ctx context.Context) {
 		return
 	}
 	a.store.setCodex(u)
+}
+
+func (a *App) doAntigravity(ctx context.Context) {
+	if a.deps.Antigravity == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
+	defer cancel()
+	u, err := a.deps.Antigravity.Fetch(ctx)
+	if err != nil {
+		a.store.markAntigravityStale()
+		a.log.Warn("fetch antigravity usage", "err", err)
+		return
+	}
+	a.store.setAntigravity(u)
 }
 
 // doMarkets fetches all instrument quotes in one batch and splits them into

@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 )
@@ -15,7 +14,6 @@ const sampleResponse = `{
     "temperature_2m":18.1,
     "apparent_temperature":16.4,
     "relative_humidity_2m":64,
-    "pressure_msl":1013.2,
     "wind_speed_10m":13.9,
     "weather_code":80
   },
@@ -36,10 +34,6 @@ func TestFetch(t *testing.T) {
 	t.Parallel()
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		current := r.URL.Query().Get("current")
-		if !strings.Contains(","+current+",", ",pressure_msl,") {
-			t.Errorf("current query = %q, want pressure_msl", current)
-		}
 		_, _ = w.Write([]byte(sampleResponse))
 	}))
 	defer srv.Close()
@@ -59,7 +53,7 @@ func TestFetch(t *testing.T) {
 	if w.Now.TempC != 18.1 || w.Now.Humidity != 64 || w.Now.Code != 80 {
 		t.Errorf("now = %+v", w.Now)
 	}
-	if w.Now.PressureHPa != 1013.2 || w.Now.WindKmh != 13.9 {
+	if w.Now.WindKmh != 13.9 {
 		t.Errorf("weather details = %+v", w.Now)
 	}
 	if len(w.Hours) != 3 {

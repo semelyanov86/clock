@@ -20,18 +20,26 @@ func TestRenderProducesValidJPEG(t *testing.T) {
 	now := time.Date(2026, 6, 7, 14, 32, 0, 0, time.UTC)
 	claudeOnly := model.SampleSnapshot(now)
 	claudeOnly.Codex = model.ProviderUsage{}
+	claudeOnly.Antigravity = model.ProviderUsage{}
 	codexOnly := model.SampleSnapshot(now)
 	codexOnly.Claude = model.ProviderUsage{}
+	codexOnly.Antigravity = model.ProviderUsage{}
 	codexOnly.Codex.Primary = model.UsageWindow{}
+	antigravityStale := model.SampleSnapshot(now)
+	antigravityStale.Claude = model.ProviderUsage{}
+	antigravityStale.Codex = model.ProviderUsage{}
+	antigravityStale.Antigravity.Stale = true
+	antigravityStale.Antigravity.Primary = model.UsageWindow{}
 	snaps := map[string]model.Snapshot{
-		"both providers": model.SampleSnapshot(now),
-		"Claude only":    claudeOnly,
-		"Codex only":     codexOnly,
-		"empty":          {Generated: now}, // no data must not panic
+		"all providers":          model.SampleSnapshot(now),
+		"Claude only":            claudeOnly,
+		"Codex only":             codexOnly,
+		"Antigravity stale only": antigravityStale,
+		"empty":                  {Generated: now}, // no data must not panic
 	}
 	for name, snap := range snaps {
 		pageCount := numPages
-		if snap.Claude.Available() || snap.Codex.Available() {
+		if hasUsage(snap) {
 			pageCount++
 		}
 		for frame := 0; frame < pageCount; frame++ {
@@ -53,6 +61,31 @@ func TestRenderProducesValidJPEG(t *testing.T) {
 				t.Errorf("%s frame %d: dims %dx%d, want %dx%d", name, frame, cfg.Width, cfg.Height, CanvasW, CanvasH)
 			}
 		}
+	}
+}
+
+func TestHasUsage(t *testing.T) {
+	t.Parallel()
+
+	valid := model.ProviderUsage{Secondary: model.UsageWindow{Utilization: 0.1, Valid: true}}
+	tests := []struct {
+		name string
+		snap model.Snapshot
+		want bool
+	}{
+		{name: "no providers", snap: model.Snapshot{}, want: false},
+		{name: "Claude", snap: model.Snapshot{Claude: valid}, want: true},
+		{name: "Codex", snap: model.Snapshot{Codex: valid}, want: true},
+		{name: "Antigravity", snap: model.Snapshot{Antigravity: valid}, want: true},
+		{name: "stale without windows", snap: model.Snapshot{Antigravity: model.ProviderUsage{Stale: true}}, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := hasUsage(tt.snap); got != tt.want {
+				t.Errorf("hasUsage() = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -83,28 +116,6 @@ func TestRoundTemp(t *testing.T) {
 	}
 }
 
-func TestFormatPressure(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name string
-		in   float64
-		want string
-	}{
-		{name: "standard atmosphere", in: 1013.25, want: "760 мм рт. ст."},
-		{name: "round conversion", in: 1000, want: "750 мм рт. ст."},
-		{name: "missing", in: 0, want: "—"},
-		{name: "invalid", in: -1, want: "—"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := formatPressure(tt.in); got != tt.want {
-				t.Errorf("formatPressure(%v) = %q, want %q", tt.in, got, tt.want)
-			}
-		})
-	}
-}
-
 func TestFormatWind(t *testing.T) {
 	t.Parallel()
 
@@ -122,56 +133,6 @@ func TestFormatWind(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := formatWind(tt.in); got != tt.want {
 				t.Errorf("formatWind(%v) = %q, want %q", tt.in, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestWeatherCardValues(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name         string
-		weather      model.WeatherNow
-		wantPressure string
-		wantWind     string
-		wantValid    bool
-	}{
-		{
-			name:         "available",
-			weather:      model.WeatherNow{PressureHPa: 1013.25, WindKmh: 13.9},
-			wantPressure: "760 мм рт. ст.",
-			wantWind:     "14 км/ч",
-			wantValid:    true,
-		},
-		{
-			name:         "calm is valid",
-			weather:      model.WeatherNow{PressureHPa: 1013.25},
-			wantPressure: "760 мм рт. ст.",
-			wantWind:     "0 км/ч",
-			wantValid:    true,
-		},
-		{
-			name:         "missing weather",
-			weather:      model.WeatherNow{},
-			wantPressure: "—",
-			wantWind:     "—",
-			wantValid:    false,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			pressure, wind, valid := weatherCardValues(tt.weather)
-			if pressure != tt.wantPressure || wind != tt.wantWind || valid != tt.wantValid {
-				t.Errorf(
-					"weatherCardValues() = %q, %q, %v; want %q, %q, %v",
-					pressure,
-					wind,
-					valid,
-					tt.wantPressure,
-					tt.wantWind,
-					tt.wantValid,
-				)
 			}
 		})
 	}

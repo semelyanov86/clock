@@ -71,13 +71,13 @@ func (r *Renderer) Render(snap model.Snapshot, frame int) ([]byte, error) {
 	body := rect{x: 20, y: headerBottom + 14, w: CanvasW - 40, h: CanvasH - 20 - (headerBottom + 14) - 44}
 
 	// The base pages always rotate; the AI-usage page joins the rotation when at
-	// least one provider has data (both widgets are independently opt-in).
+	// least one provider has data (each usage widget is independently opt-in).
 	pages := []func(rect){
 		func(a rect) { r.pagePortfolio(dc, snap, a) },
 		func(a rect) { r.pageMarkets(dc, snap, a) },
 		func(a rect) { r.pageInfo(dc, snap, frame, a) },
 	}
-	if snap.Claude.Available() || snap.Codex.Available() {
+	if hasUsage(snap) {
 		pages = append(pages, func(a rect) { r.pageAILimits(dc, snap, a) })
 	}
 
@@ -86,6 +86,12 @@ func (r *Renderer) Render(snap model.Snapshot, frame int) ([]byte, error) {
 
 	r.drawFooter(dc, snap, page, len(pages))
 	return encodeJPEG(dc)
+}
+
+// hasUsage reports whether any AI provider has limits to show, which decides
+// whether the AI-limits page joins the rotation.
+func hasUsage(snap model.Snapshot) bool {
+	return snap.Claude.Available() || snap.Codex.Available() || snap.Antigravity.Available()
 }
 
 func (r *Renderer) drawBackground(dc *gg.Context) {

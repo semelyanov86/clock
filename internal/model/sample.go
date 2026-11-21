@@ -12,12 +12,11 @@ func SampleSnapshot(now time.Time) Snapshot {
 		Weather: Weather{
 			City: "Гамбург",
 			Now: WeatherNow{
-				TempC:       18.1,
-				FeelsC:      16.4,
-				Code:        80,
-				Humidity:    64,
-				PressureHPa: 1013.25,
-				WindKmh:     13.9,
+				TempC:    18.1,
+				FeelsC:   16.4,
+				Code:     80,
+				Humidity: 64,
+				WindKmh:  13.9,
 			},
 			Hours: []WeatherHour{
 				{Time: now.Add(1 * time.Hour), TempC: 18.4, Code: 3},
@@ -82,6 +81,21 @@ func SampleSnapshot(now time.Time) Snapshot {
 				Utilization: 0.08,
 				Duration:    7 * 24 * time.Hour,
 				ResetAt:     now.Add(6*24*time.Hour + 4*time.Hour),
+				Valid:       true,
+			},
+		},
+		Antigravity: ProviderUsage{
+			Updated: now,
+			Primary: UsageWindow{
+				Utilization: 0.12,
+				Duration:    5 * time.Hour,
+				ResetAt:     now.Add(3*time.Hour + 41*time.Minute),
+				Valid:       true,
+			},
+			Secondary: UsageWindow{
+				Utilization: 0.31,
+				Duration:    7 * 24 * time.Hour,
+				ResetAt:     now.Add(3*24*time.Hour + 23*time.Hour),
 				Valid:       true,
 			},
 		},

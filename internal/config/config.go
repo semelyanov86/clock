@@ -17,13 +17,14 @@ import (
 
 // Config is the fully resolved configuration.
 type Config struct {
-	Device    Device
-	Freedom   Freedom
-	Favqs     Favqs
-	Weather   Weather
-	Claude    Claude
-	Codex     Codex
-	Intervals Intervals
+	Device      Device
+	Freedom     Freedom
+	Favqs       Favqs
+	Weather     Weather
+	Claude      Claude
+	Codex       Codex
+	Antigravity Antigravity
+	Intervals   Intervals
 	// BrightnessSchedule sets the display brightness at fixed times of day (in
 	// CLOCK_TZ). Empty disables the scheduler. The user drops brightness to 0 at
 	// night manually; these points ramp it back up in the morning.
@@ -141,16 +142,25 @@ type Codex struct {
 	Bin     string
 }
 
+// Antigravity holds settings for the optional Gemini usage widget. The service
+// runs the local Antigravity CLI's /usage command, which reports the account
+// quota without starting a model turn.
+type Antigravity struct {
+	Enabled bool
+	Bin     string
+}
+
 // Intervals controls refresh cadence and frame rotation.
 type Intervals struct {
-	Frame     time.Duration
-	Weather   time.Duration
-	Markets   time.Duration
-	Portfolio time.Duration
-	News      time.Duration
-	Quote     time.Duration
-	Claude    time.Duration
-	Codex     time.Duration
+	Frame       time.Duration
+	Weather     time.Duration
+	Markets     time.Duration
+	Portfolio   time.Duration
+	News        time.Duration
+	Quote       time.Duration
+	Claude      time.Duration
+	Codex       time.Duration
+	Antigravity time.Duration
 }
 
 // HasFreedom reports whether Freedom24 credentials are present.
@@ -166,6 +176,10 @@ func (c Config) HasClaude() bool { return c.Claude.Enabled && c.Claude.Credentia
 // HasCodex reports whether the Codex-usage widget is enabled and has a CLI
 // executable configured.
 func (c Config) HasCodex() bool { return c.Codex.Enabled && c.Codex.Bin != "" }
+
+// HasAntigravity reports whether the Gemini-usage widget is enabled and has an
+// Antigravity CLI executable configured.
+func (c Config) HasAntigravity() bool { return c.Antigravity.Enabled && c.Antigravity.Bin != "" }
 
 // Load reads the configuration from the environment, applying defaults and
 // validating every value. It returns the joined set of all problems found.
@@ -239,15 +253,20 @@ func Load() (Config, error) {
 			Enabled: getb("CODEX_USAGE_ENABLED", false),
 			Bin:     env("CODEX_BIN", "codex"),
 		},
+		Antigravity: Antigravity{
+			Enabled: getb("ANTIGRAVITY_USAGE_ENABLED", false),
+			Bin:     env("ANTIGRAVITY_BIN", "agy"),
+		},
 		Intervals: Intervals{
-			Frame:     getd("FRAME_INTERVAL", 13*time.Second),
-			Weather:   getd("WEATHER_INTERVAL", 10*time.Minute),
-			Markets:   getd("MARKETS_INTERVAL", 60*time.Second),
-			Portfolio: getd("PORTFOLIO_INTERVAL", 90*time.Second),
-			News:      getd("NEWS_INTERVAL", 5*time.Minute),
-			Quote:     getd("QUOTE_INTERVAL", 30*time.Minute),
-			Claude:    getd("CLAUDE_USAGE_INTERVAL", 5*time.Minute),
-			Codex:     getd("CODEX_USAGE_INTERVAL", 5*time.Minute),
+			Frame:       getd("FRAME_INTERVAL", 13*time.Second),
+			Weather:     getd("WEATHER_INTERVAL", 10*time.Minute),
+			Markets:     getd("MARKETS_INTERVAL", 60*time.Second),
+			Portfolio:   getd("PORTFOLIO_INTERVAL", 90*time.Second),
+			News:        getd("NEWS_INTERVAL", 5*time.Minute),
+			Quote:       getd("QUOTE_INTERVAL", 30*time.Minute),
+			Claude:      getd("CLAUDE_USAGE_INTERVAL", 5*time.Minute),
+			Codex:       getd("CODEX_USAGE_INTERVAL", 5*time.Minute),
+			Antigravity: getd("ANTIGRAVITY_USAGE_INTERVAL", 5*time.Minute),
 		},
 		BrightnessSchedule: brightness,
 		Ambient: Ambient{
@@ -281,14 +300,15 @@ func (c Config) validate() []error {
 	add(c.Device.Timeout > 0, "DIVOOM_TIMEOUT_MS must be > 0")
 
 	for name, d := range map[string]time.Duration{
-		"FRAME_INTERVAL":        c.Intervals.Frame,
-		"WEATHER_INTERVAL":      c.Intervals.Weather,
-		"MARKETS_INTERVAL":      c.Intervals.Markets,
-		"PORTFOLIO_INTERVAL":    c.Intervals.Portfolio,
-		"NEWS_INTERVAL":         c.Intervals.News,
-		"QUOTE_INTERVAL":        c.Intervals.Quote,
-		"CLAUDE_USAGE_INTERVAL": c.Intervals.Claude,
-		"CODEX_USAGE_INTERVAL":  c.Intervals.Codex,
+		"FRAME_INTERVAL":             c.Intervals.Frame,
+		"WEATHER_INTERVAL":           c.Intervals.Weather,
+		"MARKETS_INTERVAL":           c.Intervals.Markets,
+		"PORTFOLIO_INTERVAL":         c.Intervals.Portfolio,
+		"NEWS_INTERVAL":              c.Intervals.News,
+		"QUOTE_INTERVAL":             c.Intervals.Quote,
+		"CLAUDE_USAGE_INTERVAL":      c.Intervals.Claude,
+		"CODEX_USAGE_INTERVAL":       c.Intervals.Codex,
+		"ANTIGRAVITY_USAGE_INTERVAL": c.Intervals.Antigravity,
 	} {
 		add(d > 0, name+" must be > 0")
 	}
@@ -320,6 +340,9 @@ func (c Config) validate() []error {
 	}
 	if c.Codex.Enabled {
 		add(c.Codex.Bin != "", "CODEX_BIN must not be empty when CODEX_USAGE_ENABLED=true")
+	}
+	if c.Antigravity.Enabled {
+		add(c.Antigravity.Bin != "", "ANTIGRAVITY_BIN must not be empty when ANTIGRAVITY_USAGE_ENABLED=true")
 	}
 	// The side-light pools are validated even with an empty schedule: they are also
 	// drawn from by `clock --ambient on`, and an out-of-range effect is stored by

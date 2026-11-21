@@ -23,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/semelyanov86/clock/internal/antigravityusage"
 	"github.com/semelyanov86/clock/internal/app"
 	"github.com/semelyanov86/clock/internal/claudeusage"
 	"github.com/semelyanov86/clock/internal/codexusage"
@@ -124,6 +125,13 @@ func wire(cfg config.Config, log *slog.Logger, rnd *render.Renderer) app.Deps {
 		log.Info("Codex usage widget enabled", "binary", cfg.Codex.Bin)
 	} else {
 		log.Info("Codex usage widget disabled (set CODEX_USAGE_ENABLED=true to enable)")
+	}
+
+	if cfg.HasAntigravity() {
+		deps.Antigravity = antigravityusage.New(cfg.Antigravity.Bin)
+		log.Info("Antigravity usage widget enabled", "binary", cfg.Antigravity.Bin)
+	} else {
+		log.Info("Antigravity usage widget disabled (set ANTIGRAVITY_USAGE_ENABLED=true to enable)")
 	}
 
 	if cfg.HasFreedom() {
