@@ -210,7 +210,7 @@ func Load() (Config, error) {
 
 	c := Config{
 		Device: Device{
-			Host:       env("DIVOOM_DEVICE_HOST", "192.168.178.40"),
+			Host:       env("DIVOOM_DEVICE_HOST", "192.168.178.45"),
 			Port:       geti("DIVOOM_DEVICE_PORT", 9000),
 			Timeout:    time.Duration(geti("DIVOOM_TIMEOUT_MS", 45000)) * time.Millisecond,
 			ClockID:    geti("DIVOOM_CLOCK_ID", 0),

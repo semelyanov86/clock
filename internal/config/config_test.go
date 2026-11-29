@@ -8,7 +8,7 @@ func TestLoadValidDefaults(t *testing.T) {
 	// A minimal valid environment. The credential variables are cleared
 	// explicitly: `task` loads .env into the test process, so a developer with real
 	// secrets on disk would otherwise see this fail.
-	t.Setenv("DIVOOM_DEVICE_HOST", "192.168.178.40")
+	t.Setenv("DIVOOM_DEVICE_HOST", "192.168.178.45")
 	for _, key := range []string{"FREEDOM_LOGIN", "FREEDOM_PASSWORD", "FAVQS_API_TOKEN"} {
 		t.Setenv(key, "")
 	}
@@ -73,7 +73,7 @@ func TestLoadInvalidValuesAreErrors(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("DIVOOM_DEVICE_HOST", "192.168.178.40")
+			t.Setenv("DIVOOM_DEVICE_HOST", "192.168.178.45")
 			t.Setenv(tt.key, tt.val)
 			if _, err := Load(); err == nil {
 				t.Fatalf("expected error for %s=%q", tt.key, tt.val)
@@ -130,7 +130,7 @@ func TestLoadAntigravityUsage(t *testing.T) {
 }
 
 func TestLoadDefaultBrightnessSchedule(t *testing.T) {
-	t.Setenv("DIVOOM_DEVICE_HOST", "192.168.178.40")
+	t.Setenv("DIVOOM_DEVICE_HOST", "192.168.178.45")
 	c, err := Load()
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -147,7 +147,7 @@ func TestLoadDefaultBrightnessSchedule(t *testing.T) {
 }
 
 func TestLoadDefaultAmbientSchedule(t *testing.T) {
-	t.Setenv("DIVOOM_DEVICE_HOST", "192.168.178.40")
+	t.Setenv("DIVOOM_DEVICE_HOST", "192.168.178.45")
 	c, err := Load()
 	if err != nil {
 		t.Fatalf("Load: %v", err)

@@ -20,7 +20,7 @@ LAN-API Divoom в инструменты для Claude Code.
 | Параметр          | Значение                                   |
 |-------------------|--------------------------------------------|
 | Модель            | Divoom Times Frame (`DeviceType: "Frame"`) |
-| IP в локальной сети | `192.168.178.40`                         |
+| IP в локальной сети | `192.168.178.45` (закреплён в FRITZ!Box) |
 | Порт LAN API      | `9000` (HTTP)                              |
 | DeviceId          | `300378939`                                |
 | Разрешение холста | 800 × 1280 (портрет)                       |
@@ -57,7 +57,7 @@ cd tools/mcp-divoom-lan && npm install && npm run build
 # 2. Зарегистрировать MCP-сервер в проекте (создаёт .mcp.json)
 cd /data/web/clock
 claude mcp add divoom-lan --scope project \
-  -e DIVOOM_DEVICE_HOST=192.168.178.40 \
+  -e DIVOOM_DEVICE_HOST=192.168.178.45 \
   -e DIVOOM_DEVICE_PORT=9000 \
   -e DIVOOM_TIMEOUT_MS=45000 \
   -- node /data/web/clock/tools/mcp-divoom-lan/dist/index.js
@@ -72,12 +72,12 @@ Read-only команды, безопасны:
 
 ```bash
 # Яркость + тип устройства
-curl -s -X POST http://192.168.178.40:9000/divoom_api \
+curl -s -X POST http://192.168.178.45:9000/divoom_api \
   -H 'Content-Type: application/json; charset=UTF-8' \
   -d '{"Command":"Sys/GetBrightness","ReturnCode":0}'
 
 # Текущий циферблат целиком
-curl -s -X POST http://192.168.178.40:9000/divoom_api \
+curl -s -X POST http://192.168.178.45:9000/divoom_api \
   -H 'Content-Type: application/json; charset=UTF-8' \
   -d '{"Command":"Device/GetLocalClockInfo","ReturnCode":0,"UseCurrentDisplayClock":1}'
 ```
@@ -150,7 +150,7 @@ Contabo (всегда онлайн): Go-сервис
                       │  WireGuard-туннель Contabo ↔ FRITZ!Box 7690
    FRITZ!Box 7690 ◄───┘  (роутер всегда включён)
         │ домашняя сеть
-   Divoom Times Frame (192.168.178.40:9000)
+   Divoom Times Frame (192.168.178.45:9000)
 ```
 
 - **Pull не работает** на Times Frame (часы не тянут наш URL — проверено 3 способами,
@@ -166,7 +166,7 @@ Contabo (всегда онлайн): Go-сервис
 ## Деплой и WireGuard
 
 Go-сервис крутится на Contabo (`ssh sergeyem.ru`) под systemd и пушит картинку на
-устройство `192.168.178.40:9000` через **WireGuard-туннель** до домашнего FRITZ!Box.
+устройство `192.168.178.45:9000` через **WireGuard-туннель** до домашнего FRITZ!Box.
 Файлы инфраструктуры лежат в [`deploy/`](./deploy/).
 
 ### 1. Туннель WireGuard (Contabo ↔ FRITZ!Box 7690)
@@ -188,7 +188,7 @@ FRITZ!Box — **сервер** WireGuard, Contabo — **клиент**.
    sudo install -m 0600 -o root -g root wg0.conf /etc/wireguard/wg0.conf
    sudo systemctl enable --now wg-quick@wg0
    sudo wg show wg0          # проверка: должен появиться peer и свежий handshake
-   ping -c3 192.168.178.40   # устройство доступно через туннель
+   ping -c3 192.168.178.45   # устройство доступно через туннель
    ```
 
 ### 2. Авто-переразрешение endpoint при смене домашнего IP
@@ -196,7 +196,7 @@ FRITZ!Box — **сервер** WireGuard, Contabo — **клиент**.
 `Endpoint` в конфиге — это **MyFRITZ!-DDNS-имя** (`…myfritz.net`), потому что домашний
 IPv6-префикс провайдер ротирует примерно **раз в сутки**. WireGuard резолвит endpoint
 **только один раз при старте** и сам DNS не перечитывает — после ротации все пуши падают
-с `dial tcp 192.168.178.40:9000: i/o timeout`, и дисплей «застывает» на последнем
+с `dial tcp 192.168.178.45:9000: i/o timeout`, и дисплей «застывает» на последнем
 долетевшем кадре. Чтобы туннель следовал за новым адресом, скрипт
 [`deploy/wg-reresolve-wg0.sh`](./deploy/wg-reresolve-wg0.sh) каждые 2 минуты
 переразрешает endpoint и обновляет его через `wg set`. Скрипт **предпочитает IPv4
@@ -230,7 +230,7 @@ journalctl -u wg-reresolve.service -n 5     # без ошибок = endpoint о�
 
 ```bash
 sudo wg show wg0                 # старый handshake + «много sent / мало received» = туннель лёг
-ping -c3 192.168.178.40          # 100% потерь = устройство недоступно через туннель
+ping -c3 192.168.178.45          # 100% потерь = устройство недоступно через туннель
 sudo systemctl restart wg-quick@wg0   # мгновенный фикс: перерезолвить endpoint вручную
 journalctl -u clock -n 50        # таймауты пуша на стороне сервиса
 ping -6 -c2 google.com           # IPv6 сервера жив? (шлюз Contabo — fe80::1, см. netplan)

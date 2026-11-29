@@ -23,7 +23,7 @@
 | Параметр        | Значение                                              |
 |-----------------|-------------------------------------------------------|
 | Модель          | Divoom Times Frame (`DeviceType: "Frame"`)            |
-| IP              | `192.168.178.40`                                      |
+| IP              | `192.168.178.45` — закреплён в FRITZ!Box (до 2026-11-29 был `.40`, DHCP сменил после простоя) |
 | Порт LAN API    | `9000` (HTTP)                                          |
 | DeviceId        | `300378939`                                           |
 | Логический холст| **800 × 1280** (портрет)                              |
@@ -31,7 +31,7 @@
 | Текущая тема    | ClockId 218 «HUD Finance» (`NameEn: "HUD Finance"`)   |
 | Роутер (шлюз)   | AVM FRITZ!Box 7690 @ `192.168.178.1` (встроенный WireGuard) |
 
-Проверка живости: `ping 192.168.178.40` или `curl` (см. README, раздел «Проверка связи»).
+Проверка живости: `ping 192.168.178.45` или `curl` (см. README, раздел «Проверка связи»).
 
 ## MCP-сервер `divoom-lan`
 
@@ -39,7 +39,7 @@
   https://github.com/DivoomDevelop/mcp-divoom-lan). Node.js/TypeScript, собирается в
   `tools/mcp-divoom-lan/dist/index.js`.
 - **Зарегистрирован** в `/data/web/clock/.mcp.json` (project scope), env:
-  `DIVOOM_DEVICE_HOST=192.168.178.40`, `DIVOOM_DEVICE_PORT=9000`, `DIVOOM_TIMEOUT_MS=45000`.
+  `DIVOOM_DEVICE_HOST=192.168.178.45`, `DIVOOM_DEVICE_PORT=9000`, `DIVOOM_TIMEOUT_MS=45000`.
 - **Пересборка после изменений в исходнике:** `cd tools/mcp-divoom-lan && npm run build`.
 - Инструменты MCP доступны в новой сессии Claude Code (сервер поднимается при старте
   сессии). В рамках одной уже запущенной сессии новый MCP не подхватывается — нужен
@@ -49,7 +49,7 @@
 
 Сервер общается с устройством по HTTP:
 
-- **JSON-команды:** `POST http://192.168.178.40:9000/divoom_api`, тело
+- **JSON-команды:** `POST http://192.168.178.45:9000/divoom_api`, тело
   `{ "Command": "<Namespace/Action>", "ReturnCode": 0, ... }`. В **запросе** корневой
   `ReturnCode` всегда `0`; в **ответе** `ReturnCode: 0` означает успех, иначе смотри
   `ReturnMessage`.
@@ -106,18 +106,18 @@ Divoom настройки для неё нет** (пользователь пр�
 
 ```bash
 # прочитать состояние
-curl -s -X POST http://192.168.178.40:9000/divoom_api \
+curl -s -X POST http://192.168.178.45:9000/divoom_api \
   -H 'Content-Type: application/json; charset=UTF-8' \
   -d '{"Command":"Channel/GetAmbientLight","ReturnCode":0}'
 # → {"Brightness":100,"ColorCycle":0,"EqOnOff":0,"Color":"#ffffff","SelectEffect":1, …}
 
 # ВЫКЛЮЧИТЬ
-curl -s -X POST http://192.168.178.40:9000/divoom_api \
+curl -s -X POST http://192.168.178.45:9000/divoom_api \
   -H 'Content-Type: application/json; charset=UTF-8' \
   -d '{"Command":"Channel/SetAmbientLight","ReturnCode":0,"Brightness":0,"ColorCycle":0,"EqOnOff":0,"Color":"#000000","SelectEffect":0}'
 
 # ВКЛЮЧИТЬ — текущий пресет пользователя: белый, вся линия плавно разгорается и гаснет
-curl -s -X POST http://192.168.178.40:9000/divoom_api \
+curl -s -X POST http://192.168.178.45:9000/divoom_api \
   -H 'Content-Type: application/json; charset=UTF-8' \
   -d '{"Command":"Channel/SetAmbientLight","ReturnCode":0,"Brightness":100,"ColorCycle":0,"EqOnOff":0,"Color":"#ffffff","SelectEffect":6}'
 ```
@@ -256,7 +256,7 @@ curl -s -X POST http://192.168.178.40:9000/divoom_api \
 
 ### Принятая топология (РЕШЕНО): Contabo + WireGuard через FRITZ!Box
 
-Устройство `192.168.178.40` доступно только в домашней сети; Contabo из интернета до него
+Устройство `192.168.178.45` доступно только в домашней сети; Contabo из интернета до него
 не дотянется напрямую, а домашний ПК не всегда включён. Решение — использовать **роутер
 (он всегда включён)**:
 
@@ -265,7 +265,7 @@ curl -s -X POST http://192.168.178.40:9000/divoom_api \
 - **Contabo (всегда онлайн):** Go-сервис делает ВСЁ — Freedom24 (read-only) + погода +
   RSS Habr + курсы + цитата → рендер картинки 800×1280 → пуш на устройство.
 - **WireGuard-туннель Contabo ↔ FRITZ!Box 7690:** даёт Contabo доступ в домашнюю LAN,
-  и Go-сервис пушит картинку прямо на `192.168.178.40:9000` через туннель.
+  и Go-сервис пушит картинку прямо на `192.168.178.45:9000` через туннель.
 - Плюсы: ничего не торчит в открытый интернет (шифрованный туннель), нового железа не
   нужно, ПК может быть выключен, обновления 24/7. Всё на Contabo, как и хотел пользователь.
 - Топология туннеля: вероятно немецкий канал за CGNAT/DS-Lite → удобнее **FRITZ!Box как
@@ -345,7 +345,7 @@ Go 1.25.12 (содержит security-fixes стандартной библио�
 | Веб-стек | nginx (active), PHP 8.5 + Laravel Octane (RoadRunner), MySQL, Redis |
 | **Go** | **1.26.4** в `/usr/local/go` (official tarball; PATH через `/etc/profile.d/go.sh`, `GOPATH=~/go`). Обновление: скачать новый tarball с go.dev → проверить sha256 → `sudo rm -rf /usr/local/go && sudo tar -C /usr/local -xzf <tarball>` |
 | Docker / task | отсутствуют |
-| WireGuard | **НЕ настроен** (нет `/etc/wireguard`) — нужен для доступа к Divoom `192.168.178.40` через FRITZ!Box (см. топологию выше) |
+| WireGuard | **НЕ настроен** (нет `/etc/wireguard`) — нужен для доступа к Divoom `192.168.178.45` через FRITZ!Box (см. топологию выше) |
 | Управление | **Ansible** (конфиги помечены `# Ansible managed`; плейбуки лежат вне сервера → ручные правки конфигов могут быть перезатёрты) |
 
 **Конвенция деплоя сайтов (повторить для clock-сервиса):**
@@ -474,12 +474,12 @@ task audit                # полный гейт: fmt + vet + lint + race-те�
 cd tools/mcp-divoom-lan && npm run build
 
 # Быстрая проверка связи (read-only)
-curl -s -X POST http://192.168.178.40:9000/divoom_api \
+curl -s -X POST http://192.168.178.45:9000/divoom_api \
   -H 'Content-Type: application/json; charset=UTF-8' \
   -d '{"Command":"Sys/GetBrightness","ReturnCode":0}'
 
 # Прочитать текущий циферблат
-curl -s -X POST http://192.168.178.40:9000/divoom_api \
+curl -s -X POST http://192.168.178.45:9000/divoom_api \
   -H 'Content-Type: application/json; charset=UTF-8' \
   -d '{"Command":"Device/GetLocalClockInfo","ReturnCode":0,"UseCurrentDisplayClock":1}'
 ```
@@ -672,6 +672,6 @@ Claude Code из `~/.claude/.credentials.json` и шлёт микро-`messages`
       независимые partial/stale состояния и live-проверенные источники (см. подраздел выше).
 - [x] Боковая RGB-подсветка по расписанию (вкл 07:00 со случайным видом / выкл 22:30) — в сервисе,
       `AMBIENT_*` в ENV, проверено на устройстве и на сервере (2026-08-10).
-- [x] Деплой на Contabo: WireGuard-туннель до `192.168.178.40`, site-юзер `sergey`, systemd-юнит
+- [x] Деплой на Contabo: WireGuard-туннель до `192.168.178.45`, site-юзер `sergey`, systemd-юнит
       `clock.service`, авто-деплой через GitHub Actions. Рефреш OAuth-токена Claude решён в коде
       (см. подраздел выше + `deploy/clock.service` с writable homes Claude/Codex).
