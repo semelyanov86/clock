@@ -27,24 +27,22 @@ func (a *App) runAmbientSchedule(ctx context.Context) {
 		"points", len(a.cfg.Ambient.Schedule), "effects", a.cfg.Ambient.Effects,
 		"colors", len(a.cfg.Ambient.Colors))
 
-	a.syncAmbientToSchedule(ctx, loc)
-
-	for {
-		now := time.Now().In(loc)
-		wait, point := nextAmbientEvent(now, a.cfg.Ambient.Schedule)
-		a.log.Info("next ambient light change",
-			"at", now.Add(wait).Format("2006-01-02T15:04 MST"),
-			"on", point.On, "in", wait.Round(time.Second).String())
-
-		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
-			a.applyAmbient(ctx, point.On)
-		}
+	// The first point is fixed before the start-up correction, so a correction
+	// that runs past it (a slow read at 22:29:55) cannot skip it: the schedule
+	// below applies it as soon as the correction returns.
+	start := time.Now().In(loc)
+	next := func(t time.Time) (time.Duration, config.AmbientPoint) {
+		return nextAmbientEvent(t, a.cfg.Ambient.Schedule)
 	}
+	wait, _ := next(start)
+	a.syncAmbientToSchedule(ctx, start, start.Add(wait))
+
+	followSchedule(ctx, start, next,
+		func(at time.Time, p config.AmbientPoint) {
+			a.log.Info("next ambient light change", "at", at.Format("2006-01-02T15:04 MST"),
+				"on", p.On, "in", time.Until(at).Round(time.Second).String())
+		},
+		func(p config.AmbientPoint, until time.Time) { a.applyAmbient(ctx, p.On, until) })
 }
 
 // syncAmbientToSchedule aligns the strip with what the schedule says it should
@@ -53,10 +51,13 @@ func (a *App) runAmbientSchedule(ctx context.Context) {
 // deploy) would otherwise leave the strip dark all day or lit all night. It only
 // writes when the device disagrees, so a routine restart does not re-roll the
 // day's look.
-func (a *App) syncAmbientToSchedule(ctx context.Context, loc *time.Location) {
-	wantOn := ambientStateAt(time.Now().In(loc), a.cfg.Ambient.Schedule)
-
-	rctx, cancel := context.WithTimeout(ctx, a.cfg.Device.Timeout)
+//
+// now is when the check started and until the next scheduled point: the read,
+// the correction and its read-back all end by until, after which that point
+// takes over. A lit strip also tells which effect is showing, so the next
+// switch-on avoids it even across a restart.
+func (a *App) syncAmbientToSchedule(ctx context.Context, now, until time.Time) {
+	rctx, cancel := a.deviceCtx(ctx, until)
 	got, err := a.deps.Device.GetAmbientLight(rctx)
 	cancel()
 	if err != nil {
@@ -65,24 +66,29 @@ func (a *App) syncAmbientToSchedule(ctx context.Context, loc *time.Location) {
 		a.log.Warn("ambient light: read state at startup", "err", err)
 		return
 	}
+	if got.On() {
+		a.lastAmbientEffect = got.SelectEffect
+	}
+	wantOn := ambientStateAt(now, a.cfg.Ambient.Schedule)
 	if got.On() == wantOn {
 		a.log.Info("ambient light already matches schedule", "on", wantOn,
 			"effect", got.SelectEffect, "color", got.Color)
 		return
 	}
 	a.log.Info("ambient light out of sync with schedule; correcting", "deviceOn", got.On(), "wantOn", wantOn)
-	a.applyAmbient(ctx, wantOn)
+	a.applyAmbient(ctx, wantOn, until)
 }
 
 // applyAmbient lights the strip with a freshly drawn look or blanks it, retrying
-// transient device/network failures, then reads the state back to confirm.
-func (a *App) applyAmbient(ctx context.Context, on bool) {
+// transient device/network failures until until (the next scheduled point),
+// then reads the state back to confirm.
+func (a *App) applyAmbient(ctx context.Context, on bool, until time.Time) {
 	want := AmbientOff()
 	if on {
 		want = a.nextAmbientLook()
 	}
 
-	ok := a.applyWithRetry(ctx, "ambient light", func(c context.Context) error {
+	ok := a.applyWithRetry(ctx, "ambient light", until, func(c context.Context) error {
 		return a.deps.Device.SetAmbientLight(c, want)
 	}, "on", on, "effect", want.SelectEffect, "color", want.Color, "cycle", want.ColorCycle)
 	if !ok {
@@ -91,15 +97,16 @@ func (a *App) applyAmbient(ctx context.Context, on bool) {
 	if on {
 		a.lastAmbientEffect = want.SelectEffect
 	}
-	a.verifyAmbient(ctx, want)
+	a.verifyAmbient(ctx, want, until)
 }
 
 // verifyAmbient reads the strip state back and warns when it does not match what
 // was just written — the firmware accepts an out-of-range effect and silently
 // stores 0 instead, which a successful set alone cannot catch. A failed read-back
-// is only a warning: the write itself succeeded.
-func (a *App) verifyAmbient(ctx context.Context, want divoom.AmbientLight) {
-	vctx, cancel := context.WithTimeout(ctx, a.cfg.Device.Timeout)
+// is only a warning: the write itself succeeded. The read ends by until, the
+// next scheduled point.
+func (a *App) verifyAmbient(ctx context.Context, want divoom.AmbientLight, until time.Time) {
+	vctx, cancel := a.deviceCtx(ctx, until)
 	defer cancel()
 
 	got, err := a.deps.Device.GetAmbientLight(vctx)
@@ -124,13 +131,19 @@ func (a *App) nextAmbientLook() divoom.AmbientLight {
 }
 
 // AmbientLook builds one random look for the side strip. avoidEffect is the
-// previously used effect (-1 for none), which is skipped when the pool has an
-// alternative.
+// previously used effect (-1 for none); it is never drawn again while the pool
+// holds any other effect.
 func AmbientLook(cfg config.Ambient, rnd *rand.Rand, avoidEffect int) divoom.AmbientLight {
-	effect := cfg.Effects[rnd.IntN(len(cfg.Effects))]
-	if effect == avoidEffect && len(cfg.Effects) > 1 {
-		effect = cfg.Effects[rnd.IntN(len(cfg.Effects))]
+	pool := make([]int, 0, len(cfg.Effects))
+	for _, e := range cfg.Effects {
+		if e != avoidEffect {
+			pool = append(pool, e)
+		}
 	}
+	if len(pool) == 0 {
+		pool = cfg.Effects // a single-effect pool can only repeat
+	}
+	effect := pool[rnd.IntN(len(pool))]
 	cycle := 0
 	if rnd.IntN(100) < cfg.CycleChance {
 		cycle = 1

@@ -132,24 +132,32 @@ func TestAmbientLookStaysInsideTheConfiguredPools(t *testing.T) {
 	}
 }
 
+// TestAmbientLookAvoidsRepeatingTheEffect pins D09: with any alternative in
+// the pool, the previous effect is never drawn again.
 func TestAmbientLookAvoidsRepeatingTheEffect(t *testing.T) {
 	t.Parallel()
 	cfg := testAmbient()
 	rnd := rand.New(rand.NewPCG(3, 4))
 
-	repeats := 0
 	last := -1
-	for range 200 {
+	seen := map[int]bool{}
+	for day := range 500 {
 		look := AmbientLook(cfg, rnd, last)
 		if look.SelectEffect == last {
-			repeats++
+			t.Fatalf("day %d repeated effect %d", day, last)
 		}
+		seen[look.SelectEffect] = true
 		last = look.SelectEffect
 	}
-	// A repeat needs both draws to land on the same effect: ~1/36 with six
-	// effects, so a fifth of the days repeating would mean the guard is not wired.
-	if repeats > 40 {
-		t.Errorf("%d/200 consecutive days reused the effect, want far fewer", repeats)
+	if len(seen) != len(cfg.Effects) {
+		t.Errorf("only effects %v were ever drawn from %v", seen, cfg.Effects)
+	}
+	two := testAmbient()
+	two.Effects = []int{2, 6}
+	for range 50 {
+		if got := AmbientLook(two, rnd, 6).SelectEffect; got != 2 {
+			t.Fatalf("two-effect pool repeated the previous effect: %d", got)
+		}
 	}
 }
 
@@ -169,7 +177,7 @@ func TestApplyAmbientOffWritesEveryField(t *testing.T) {
 	dev := &fakeDevice{ambientState: divoom.AmbientLight{Brightness: 100, Color: "#ffffff", SelectEffect: 6}}
 	a := testApp(t, dev, testAmbient())
 
-	a.applyAmbient(context.Background(), false)
+	a.applyAmbient(context.Background(), false, time.Time{})
 
 	if len(dev.ambient) != 1 {
 		t.Fatalf("ambient writes = %d, want 1", len(dev.ambient))
@@ -187,7 +195,7 @@ func TestApplyAmbientOnRetriesThenSucceeds(t *testing.T) {
 	dev := &fakeDevice{failAmbientSet: 2}
 	a := testApp(t, dev, testAmbient())
 
-	a.applyAmbient(context.Background(), true)
+	a.applyAmbient(context.Background(), true, time.Time{})
 
 	if dev.ambientSets != 3 {
 		t.Errorf("SetAmbientLight calls = %d, want 3 (2 failures + 1 success)", dev.ambientSets)
@@ -205,7 +213,7 @@ func TestApplyAmbientGivesUpAndKeepsLastEffect(t *testing.T) {
 	dev := &fakeDevice{failAmbientSet: 1_000_000}
 	a := testApp(t, dev, testAmbient())
 
-	a.applyAmbient(context.Background(), true)
+	a.applyAmbient(context.Background(), true, time.Time{})
 
 	if len(dev.ambient) != 0 {
 		t.Errorf("applied states = %+v, want none", dev.ambient)
@@ -266,7 +274,7 @@ func TestSyncAmbientToSchedule(t *testing.T) {
 			dev := &fakeDevice{ambientState: tt.state}
 			a := testApp(t, dev, amb)
 
-			a.syncAmbientToSchedule(context.Background(), loc)
+			a.syncAmbientToSchedule(context.Background(), time.Now().In(loc), time.Now().Add(time.Hour))
 
 			if len(dev.ambient) != tt.wantWrites {
 				t.Fatalf("writes = %d (%+v), want %d", len(dev.ambient), dev.ambient, tt.wantWrites)
@@ -283,7 +291,7 @@ func TestSyncAmbientLeavesStripAloneWhenUnreadable(t *testing.T) {
 	dev := &fakeDevice{failAmbientGet: true}
 	a := testApp(t, dev, testAmbient())
 
-	a.syncAmbientToSchedule(context.Background(), time.UTC)
+	a.syncAmbientToSchedule(context.Background(), time.Now().UTC(), time.Now().Add(time.Hour))
 
 	// Guessing here could light the strip in the middle of the night; the next
 	// scheduled point sets it anyway.

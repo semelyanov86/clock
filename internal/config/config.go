@@ -7,12 +7,14 @@ package config
 import (
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/semelyanov86/clock/internal/hardening"
+	"github.com/semelyanov86/clock/internal/model"
 )
 
 // Config is the fully resolved configuration.
@@ -32,6 +34,10 @@ type Config struct {
 	Ambient            Ambient
 	ClockTZ            string
 	LogLevel           string
+	// StateDir keeps the little state that must survive a restart (a display
+	// recovery that may have left the screen off). CLOCK_STATE_DIR, else the
+	// first entry of systemd's STATE_DIRECTORY; empty disables persistence.
+	StateDir string
 }
 
 // BrightnessPoint is one scheduled brightness change: at Hour:Min (in CLOCK_TZ)
@@ -78,6 +84,7 @@ type Device struct {
 	// between: the firmware only redraws the backdrop when a select names a
 	// different dial than the one on screen, so a single dial freezes on its
 	// first page. Either being 0 makes the service create that dial on startup.
+	// Negative values and two equal positive ids are rejected at load.
 	ClockID    int
 	ClockIDAlt int
 	ClockFont  int // device font id for the native disp 4 clock layer
@@ -92,10 +99,11 @@ type Freedom struct {
 	ETFSymbols  []string
 	BrentSymbol string
 	FXSymbols   []string
-	LogBodies   bool // when true, debug-log raw response bodies (SID redacted) for E2E
-	// ViewOnly authenticates in read-only mode (cannot trade). Safe default, but
-	// Tradernet then withholds the per-position portfolio breakdown — only a full
-	// session returns positions (the service still never sends trade commands).
+	LogBodies   bool // when true, debug-log redacted response bodies (never authByLogin) for E2E
+	// ViewOnly authenticates in view-only mode (cannot trade). The service
+	// default is false (a full session): Tradernet withholds the per-position
+	// portfolio breakdown and the real total from a view-only session. The
+	// service itself only ever sends read commands.
 	ViewOnly bool
 }
 
@@ -181,36 +189,45 @@ func (c Config) HasCodex() bool { return c.Codex.Enabled && c.Codex.Bin != "" }
 // Antigravity CLI executable configured.
 func (c Config) HasAntigravity() bool { return c.Antigravity.Enabled && c.Antigravity.Bin != "" }
 
-// Load reads the configuration from the environment, applying defaults and
+// Load reads the configuration from the process environment. See LoadFrom.
+func Load() (Config, error) { return LoadFrom(os.LookupEnv) }
+
+// LookupFunc reports the value of an environment variable and whether it is
+// set, like os.LookupEnv.
+type LookupFunc func(key string) (string, bool)
+
+// LoadFrom reads the configuration through lookup, applying defaults and
 // validating every value. It returns the joined set of all problems found.
-func Load() (Config, error) {
+// Injecting lookup keeps tests independent of the developer's environment.
+func LoadFrom(lookup LookupFunc) (Config, error) {
+	e := envReader{lookup: lookup}
 	var errs []error
-	track := func(_ any, err error) {
+	track := func(err error) {
 		if err != nil {
 			errs = append(errs, err)
 		}
 	}
-	geti := func(key string, def int) int { v, err := envInt(key, def); track(v, err); return v }
-	getf := func(key string, def float64) float64 { v, err := envFloat(key, def); track(v, err); return v }
-	getd := func(key string, def time.Duration) time.Duration { v, err := envDur(key, def); track(v, err); return v }
-	getb := func(key string, def bool) bool { v, err := envBool(key, def); track(v, err); return v }
+	geti := func(key string, def int) int { v, err := e.integer(key, def); track(err); return v }
+	getf := func(key string, def float64) float64 { v, err := e.float(key, def); track(err); return v }
+	getd := func(key string, def time.Duration) time.Duration {
+		v, err := e.duration(key, def)
+		track(err)
+		return v
+	}
+	getb := func(key string, def bool) bool { v, err := e.boolean(key, def); track(err); return v }
 
-	brightness, brightnessErr := parseBrightnessSchedule(env("BRIGHTNESS_SCHEDULE", defaultBrightnessSchedule))
-	if brightnessErr != nil {
-		errs = append(errs, brightnessErr)
-	}
-	ambientSchedule, ambientErr := parseAmbientSchedule(env("AMBIENT_SCHEDULE", defaultAmbientSchedule))
-	if ambientErr != nil {
-		errs = append(errs, ambientErr)
-	}
-	ambientEffects, effectsErr := parseIntList("AMBIENT_EFFECTS", env("AMBIENT_EFFECTS", defaultAmbientEffects))
-	if effectsErr != nil {
-		errs = append(errs, effectsErr)
-	}
+	// The schedules distinguish "unset" (use the default) from "set but empty"
+	// (disable the scheduler), as documented in .env.example.
+	brightness, err := parseBrightnessSchedule(e.raw("BRIGHTNESS_SCHEDULE", defaultBrightnessSchedule))
+	track(err)
+	ambientSchedule, err := parseAmbientSchedule(e.raw("AMBIENT_SCHEDULE", defaultAmbientSchedule))
+	track(err)
+	ambientEffects, err := parseIntList("AMBIENT_EFFECTS", e.str("AMBIENT_EFFECTS", defaultAmbientEffects))
+	track(err)
 
 	c := Config{
 		Device: Device{
-			Host:       env("DIVOOM_DEVICE_HOST", "192.168.178.45"),
+			Host:       e.str("DIVOOM_DEVICE_HOST", "192.168.178.45"),
 			Port:       geti("DIVOOM_DEVICE_PORT", 9000),
 			Timeout:    time.Duration(geti("DIVOOM_TIMEOUT_MS", 45000)) * time.Millisecond,
 			ClockID:    geti("DIVOOM_CLOCK_ID", 0),
@@ -218,44 +235,44 @@ func Load() (Config, error) {
 			ClockFont:  geti("DIVOOM_CLOCK_FONT", 24),
 		},
 		Freedom: Freedom{
-			APIURL:      env("FREEDOM_API_URL", "https://tradernet.com/api"),
-			Login:       env("FREEDOM_LOGIN", ""),
-			Password:    env("FREEDOM_PASSWORD", ""),
-			UserID:      env("FREEDOM_USER_ID", ""),
-			ETFSymbols:  envList("FREEDOM_ETF_SYMBOLS", "XEON.EU,IQQ0.EU,IBCI.EU,4GLD.EU"),
-			BrentSymbol: env("FREEDOM_BRENT_SYMBOL", "BRNT.EU"),
-			FXSymbols:   envList("FREEDOM_FX_SYMBOLS", "EUR/RUR,USD/RUR,CNY/RUR"),
+			APIURL:      e.str("FREEDOM_API_URL", "https://tradernet.com/api"),
+			Login:       e.str("FREEDOM_LOGIN", ""),
+			Password:    e.str("FREEDOM_PASSWORD", ""),
+			UserID:      e.str("FREEDOM_USER_ID", ""),
+			ETFSymbols:  e.list("FREEDOM_ETF_SYMBOLS", "XEON.EU,IQQ0.EU,IBCI.EU,4GLD.EU"),
+			BrentSymbol: e.str("FREEDOM_BRENT_SYMBOL", "BRNT.EU"),
+			FXSymbols:   e.list("FREEDOM_FX_SYMBOLS", "EUR/RUR,USD/RUR,CNY/RUR"),
 			LogBodies:   getb("FREEDOM_LOG_BODIES", false),
 			ViewOnly:    getb("FREEDOM_VIEW_ONLY", false),
 		},
-		Favqs: Favqs{Token: env("FAVQS_API_TOKEN", "")},
+		Favqs: Favqs{Token: e.str("FAVQS_API_TOKEN", "")},
 		Weather: Weather{
 			Lat:  getf("WEATHER_LAT", 53.55),
 			Lon:  getf("WEATHER_LON", 9.99),
-			City: env("WEATHER_CITY", "Гамбург"),
-			TZ:   env("WEATHER_TZ", "Europe/Berlin"),
+			City: e.str("WEATHER_CITY", "Гамбург"),
+			TZ:   e.str("WEATHER_TZ", "Europe/Berlin"),
 		},
 		Claude: Claude{
 			Enabled:         getb("CLAUDE_USAGE_ENABLED", false),
-			CredentialsPath: env("CLAUDE_CREDENTIALS_PATH", defaultClaudeCredentialsPath()),
-			Model:           env("CLAUDE_USAGE_MODEL", "claude-haiku-4-5-20251001"),
-			APIURL:          env("CLAUDE_API_URL", "https://api.anthropic.com"),
+			CredentialsPath: e.str("CLAUDE_CREDENTIALS_PATH", defaultClaudeCredentialsPath(e)),
+			Model:           e.str("CLAUDE_USAGE_MODEL", "claude-haiku-4-5-20251001"),
+			APIURL:          e.str("CLAUDE_API_URL", "https://api.anthropic.com"),
 			// Off by default: the in-process refresh is rejected (HTTP 429) by the
 			// real token endpoint, which appears to distinguish the genuine Claude
 			// Code client. Token freshness is handled out-of-process by the
 			// claude-token-refresh systemd timer (see deploy/). Kept opt-in in case
 			// the endpoint's behaviour changes.
 			OAuthRefresh:  getb("CLAUDE_OAUTH_REFRESH", false),
-			OAuthTokenURL: env("CLAUDE_OAUTH_TOKEN_URL", "https://platform.claude.com/v1/oauth/token"),
-			OAuthClientID: env("CLAUDE_OAUTH_CLIENT_ID", "9d1c250a-e61b-44d9-88ed-5944d1962f5e"),
+			OAuthTokenURL: e.str("CLAUDE_OAUTH_TOKEN_URL", "https://platform.claude.com/v1/oauth/token"),
+			OAuthClientID: e.str("CLAUDE_OAUTH_CLIENT_ID", "9d1c250a-e61b-44d9-88ed-5944d1962f5e"),
 		},
 		Codex: Codex{
 			Enabled: getb("CODEX_USAGE_ENABLED", false),
-			Bin:     env("CODEX_BIN", "codex"),
+			Bin:     e.str("CODEX_BIN", "codex"),
 		},
 		Antigravity: Antigravity{
 			Enabled: getb("ANTIGRAVITY_USAGE_ENABLED", false),
-			Bin:     env("ANTIGRAVITY_BIN", "agy"),
+			Bin:     e.str("ANTIGRAVITY_BIN", "agy"),
 		},
 		Intervals: Intervals{
 			Frame:       getd("FRAME_INTERVAL", 13*time.Second),
@@ -273,11 +290,12 @@ func Load() (Config, error) {
 			Schedule:    ambientSchedule,
 			Brightness:  geti("AMBIENT_BRIGHTNESS", 70),
 			Effects:     ambientEffects,
-			Colors:      envList("AMBIENT_COLORS", defaultAmbientColors),
+			Colors:      e.list("AMBIENT_COLORS", defaultAmbientColors),
 			CycleChance: geti("AMBIENT_COLOR_CYCLE_CHANCE", 30),
 		},
-		ClockTZ:  env("CLOCK_TZ", "Europe/Berlin"),
-		LogLevel: env("LOG_LEVEL", "info"),
+		ClockTZ:  e.str("CLOCK_TZ", "Europe/Berlin"),
+		LogLevel: e.str("LOG_LEVEL", "info"),
+		StateDir: e.str("CLOCK_STATE_DIR", firstPath(e.str("STATE_DIRECTORY", ""))),
 	}
 
 	errs = append(errs, c.validate()...)
@@ -298,6 +316,24 @@ func (c Config) validate() []error {
 	add(c.Device.Host != "", "DIVOOM_DEVICE_HOST must not be empty")
 	add(c.Device.Port >= 1 && c.Device.Port <= 65535, fmt.Sprintf("DIVOOM_DEVICE_PORT out of range: %d", c.Device.Port))
 	add(c.Device.Timeout > 0, "DIVOOM_TIMEOUT_MS must be > 0")
+	add(c.Device.ClockID >= 0, fmt.Sprintf("DIVOOM_CLOCK_ID must be >= 0 (0 = create on first frame), got %d", c.Device.ClockID))
+	add(c.Device.ClockIDAlt >= 0, fmt.Sprintf("DIVOOM_CLOCK_ID_B must be >= 0 (0 = create on first frame), got %d", c.Device.ClockIDAlt))
+	// The two dials must differ: the firmware redraws only when a select names a
+	// dial other than the one on screen, so equal ids would freeze the display.
+	add(c.Device.ClockID == 0 || c.Device.ClockID != c.Device.ClockIDAlt,
+		fmt.Sprintf("DIVOOM_CLOCK_ID and DIVOOM_CLOCK_ID_B must differ, both are %d", c.Device.ClockID))
+	// The second dial is pinned only together with the first: a lone B would
+	// make the service create a dial for A while B may be the one on screen.
+	add(c.Device.ClockIDAlt == 0 || c.Device.ClockID != 0,
+		"DIVOOM_CLOCK_ID_B is set but DIVOOM_CLOCK_ID is not; pin DIVOOM_CLOCK_ID first")
+	// The markets page has a fixed number of cards; extra symbols would be
+	// fetched every round and never shown.
+	add(c.StateDir == "" || filepath.IsAbs(c.StateDir),
+		"CLOCK_STATE_DIR must be an absolute path")
+	add(len(c.Freedom.ETFSymbols) <= model.MaxETFs,
+		fmt.Sprintf("FREEDOM_ETF_SYMBOLS lists %d symbols, the page shows at most %d", len(c.Freedom.ETFSymbols), model.MaxETFs))
+	add(len(c.Freedom.FXSymbols) <= model.MaxFX,
+		fmt.Sprintf("FREEDOM_FX_SYMBOLS lists %d pairs, the page shows at most %d", len(c.Freedom.FXSymbols), model.MaxFX))
 
 	for name, d := range map[string]time.Duration{
 		"FRAME_INTERVAL":             c.Intervals.Frame,
@@ -322,19 +358,21 @@ func (c Config) validate() []error {
 	if _, err := time.LoadLocation(c.Weather.TZ); err != nil {
 		errs = append(errs, fmt.Errorf("invalid WEATHER_TZ %q: %w", c.Weather.TZ, err))
 	}
-	if u, err := url.Parse(c.Freedom.APIURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		errs = append(errs, fmt.Errorf("FREEDOM_API_URL must be an http(s) URL, got %q", c.Freedom.APIURL))
+	// Credentials travel to these endpoints, so they must be https (plain http
+	// is accepted only for a loopback test server).
+	if err := hardening.CheckExternalURL(c.Freedom.APIURL); err != nil {
+		errs = append(errs, fmt.Errorf("invalid FREEDOM_API_URL: %w", err))
 	}
 	if c.Claude.Enabled {
 		add(c.Claude.CredentialsPath != "", "CLAUDE_CREDENTIALS_PATH must not be empty when CLAUDE_USAGE_ENABLED=true (could not resolve a default; set it explicitly)")
 		add(c.Claude.Model != "", "CLAUDE_USAGE_MODEL must not be empty when CLAUDE_USAGE_ENABLED=true")
-		if u, err := url.Parse(c.Claude.APIURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			errs = append(errs, fmt.Errorf("CLAUDE_API_URL must be an http(s) URL, got %q", c.Claude.APIURL))
+		if err := hardening.CheckExternalURL(c.Claude.APIURL); err != nil {
+			errs = append(errs, fmt.Errorf("invalid CLAUDE_API_URL: %w", err))
 		}
 		if c.Claude.OAuthRefresh {
 			add(c.Claude.OAuthClientID != "", "CLAUDE_OAUTH_CLIENT_ID must not be empty when CLAUDE_OAUTH_REFRESH=true")
-			if u, err := url.Parse(c.Claude.OAuthTokenURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-				errs = append(errs, fmt.Errorf("CLAUDE_OAUTH_TOKEN_URL must be an http(s) URL, got %q", c.Claude.OAuthTokenURL))
+			if err := hardening.CheckExternalURL(c.Claude.OAuthTokenURL); err != nil {
+				errs = append(errs, fmt.Errorf("invalid CLAUDE_OAUTH_TOKEN_URL: %w", err))
 			}
 		}
 	}
@@ -364,74 +402,116 @@ func (c Config) validate() []error {
 }
 
 // defaultClaudeCredentialsPath returns the standard Claude Code credentials
-// file path (~/.claude/.credentials.json), or "" when the home directory
-// cannot be resolved (in which case CLAUDE_CREDENTIALS_PATH must be set).
-func defaultClaudeCredentialsPath() string {
-	home, err := os.UserHomeDir()
-	if err != nil {
+// file path ($HOME/.claude/.credentials.json), or "" when HOME is not set (in
+// which case CLAUDE_CREDENTIALS_PATH must be set when the widget is enabled).
+func defaultClaudeCredentialsPath(e envReader) string {
+	home := e.str("HOME", "")
+	if home == "" {
 		return ""
 	}
 	return filepath.Join(home, ".claude", ".credentials.json")
 }
 
-func env(key, def string) string {
-	if v, ok := os.LookupEnv(key); ok && strings.TrimSpace(v) != "" {
+// envReader reads typed values through an injected lookup. A variable that is
+// unset or blank takes the default; one that is set but invalid is an error.
+type envReader struct {
+	lookup LookupFunc
+}
+
+// str returns the trimmed value, or def when the variable is unset or blank.
+// firstPath returns the first entry of a colon-separated path list (systemd
+// passes one per StateDirectory= entry).
+func firstPath(list string) string {
+	first, _, _ := strings.Cut(list, ":")
+	return first
+}
+
+func (e envReader) str(key, def string) string {
+	if v, ok := e.lookup(key); ok && strings.TrimSpace(v) != "" {
 		return strings.TrimSpace(v)
 	}
 	return def
 }
 
-func envInt(key string, def int) (int, error) {
-	v, ok := os.LookupEnv(key)
+// raw returns the trimmed value whenever the variable is set — even blank — and
+// def only when it is unset. Used where "set but empty" means "disabled".
+func (e envReader) raw(key, def string) string {
+	if v, ok := e.lookup(key); ok {
+		return strings.TrimSpace(v)
+	}
+	return def
+}
+
+func (e envReader) present(key string) (string, bool) {
+	v, ok := e.lookup(key)
 	if !ok || strings.TrimSpace(v) == "" {
+		return "", false
+	}
+	return strings.TrimSpace(v), true
+}
+
+func (e envReader) integer(key string, def int) (int, error) {
+	v, ok := e.present(key)
+	if !ok {
 		return def, nil
 	}
-	n, err := strconv.Atoi(strings.TrimSpace(v))
+	n, err := strconv.Atoi(v)
 	if err != nil {
 		return def, fmt.Errorf("invalid %s=%q: must be an integer", key, v)
 	}
 	return n, nil
 }
 
-func envFloat(key string, def float64) (float64, error) {
-	v, ok := os.LookupEnv(key)
-	if !ok || strings.TrimSpace(v) == "" {
+func (e envReader) float(key string, def float64) (float64, error) {
+	v, ok := e.present(key)
+	if !ok {
 		return def, nil
 	}
-	f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+	f, err := strconv.ParseFloat(v, 64)
 	if err != nil {
 		return def, fmt.Errorf("invalid %s=%q: must be a number", key, v)
 	}
 	return f, nil
 }
 
-func envDur(key string, def time.Duration) (time.Duration, error) {
-	v, ok := os.LookupEnv(key)
-	if !ok || strings.TrimSpace(v) == "" {
+func (e envReader) duration(key string, def time.Duration) (time.Duration, error) {
+	v, ok := e.present(key)
+	if !ok {
 		return def, nil
 	}
-	d, err := time.ParseDuration(strings.TrimSpace(v))
+	d, err := time.ParseDuration(v)
 	if err != nil {
 		return def, fmt.Errorf("invalid %s=%q: must be a Go duration (e.g. 30s, 10m)", key, v)
 	}
 	return d, nil
 }
 
-func envBool(key string, def bool) (bool, error) {
-	v, ok := os.LookupEnv(key)
-	if !ok || strings.TrimSpace(v) == "" {
+func (e envReader) boolean(key string, def bool) (bool, error) {
+	v, ok := e.present(key)
+	if !ok {
 		return def, nil
 	}
-	b, err := strconv.ParseBool(strings.TrimSpace(v))
+	b, err := strconv.ParseBool(v)
 	if err != nil {
 		return def, fmt.Errorf("invalid %s=%q: must be a boolean", key, v)
 	}
 	return b, nil
 }
 
+func (e envReader) list(key, def string) []string {
+	parts := strings.Split(e.str(key, def), ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if s := strings.TrimSpace(p); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 // defaultBrightnessSchedule ramps the display up in the morning (Berlin time):
 // the user blanks it at night, these points restore it. Override via
-// BRIGHTNESS_SCHEDULE; set it empty to disable the scheduler.
+// BRIGHTNESS_SCHEDULE; set it to an empty value to disable the scheduler.
 const defaultBrightnessSchedule = "04:00=1,05:00=9,06:00=25,07:00=40,08:00=50"
 
 // parseBrightnessSchedule parses "HH:MM=LEVEL,HH:MM=LEVEL,…" into schedule
@@ -547,16 +627,4 @@ func isHexColor(s string) bool {
 		}
 	}
 	return true
-}
-
-func envList(key, def string) []string {
-	raw := env(key, def)
-	parts := strings.Split(raw, ",")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		if s := strings.TrimSpace(p); s != "" {
-			out = append(out, s)
-		}
-	}
-	return out
 }

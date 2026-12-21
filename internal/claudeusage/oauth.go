@@ -6,14 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"os"
-	"path/filepath"
+	"regexp"
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/semelyanov86/clock/internal/hardening"
 )
 
 const (
@@ -42,7 +43,15 @@ const (
 	// endpoint sits behind Cloudflare, which has been seen to flag headless CLI
 	// refreshes as bot traffic; this mirrors the Tradernet client's WAF fix.
 	refreshUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+
+	// maxTokenResponse caps the token endpoint answer.
+	maxTokenResponse = 1 << 20
 )
+
+// oauthErrorCode matches a standard OAuth error code ("invalid_grant"). Only
+// such a code is quoted in errors: the rest of a token endpoint answer may
+// carry token material and is never logged.
+var oauthErrorCode = regexp.MustCompile(`^[a-z_]{1,64}$`)
 
 // oauthCreds is the subset of the Claude Code credentials file we read.
 type oauthCreds struct {
@@ -89,7 +98,7 @@ func (s *credStore) accessToken(ctx context.Context) (string, error) {
 	}
 
 	if s.refresh && creds.RefreshToken != "" && s.expiringSoon(creds.ExpiresAt) && s.attemptAllowedLocked() {
-		rerr := s.exchangeLocked(ctx, creds.RefreshToken)
+		rerr := s.exchangeLocked(ctx, creds)
 		s.recordAttemptLocked(rerr)
 		if rerr != nil {
 			if s.log != nil {
@@ -105,6 +114,12 @@ func (s *credStore) accessToken(ctx context.Context) (string, error) {
 
 	if creds.AccessToken == "" {
 		return "", errors.New("no claudeAiOauth.accessToken in credentials file")
+	}
+	if !s.refresh && s.expired(creds.ExpiresAt) {
+		// Renewal belongs to the official CLI (claude-token-refresh); probing with
+		// a token known to be expired would only collect a 401.
+		return "", fmt.Errorf("oauth token expired at %s; waiting for the claude CLI to renew it",
+			msToTime(creds.ExpiresAt).Format(time.RFC3339))
 	}
 	return creds.AccessToken, nil
 }
@@ -124,7 +139,7 @@ func (s *credStore) forceRefresh(ctx context.Context) (oldExpiry, newExpiry time
 		return time.Time{}, time.Time{}, errors.New("no claudeAiOauth.refreshToken in credentials file")
 	}
 	oldExpiry = msToTime(creds.ExpiresAt)
-	rerr := s.exchangeLocked(ctx, creds.RefreshToken)
+	rerr := s.exchangeLocked(ctx, creds)
 	s.recordAttemptLocked(rerr)
 	if rerr != nil {
 		return oldExpiry, time.Time{}, rerr
@@ -152,7 +167,7 @@ func (s *credStore) refreshOn401(ctx context.Context) error {
 	if creds.RefreshToken == "" {
 		return errors.New("no claudeAiOauth.refreshToken in credentials file")
 	}
-	rerr := s.exchangeLocked(ctx, creds.RefreshToken)
+	rerr := s.exchangeLocked(ctx, creds)
 	s.recordAttemptLocked(rerr)
 	return rerr
 }
@@ -184,13 +199,26 @@ func (s *credStore) recordAttemptLocked(err error) {
 	s.nextAttempt = s.now().Add(delay)
 }
 
-// exchangeLocked performs the refresh_token grant and writes the rotated token
-// back to the file. The caller must hold s.mu.
-func (s *credStore) exchangeLocked(ctx context.Context, refreshToken string) error {
-	body, err := json.Marshal(map[string]string{
-		"grant_type":    "refresh_token",
-		"refresh_token": refreshToken,
-		"client_id":     s.clientID,
+type refreshRequest struct {
+	GrantType    string `json:"grant_type"`
+	RefreshToken string `json:"refresh_token"`
+	ClientID     string `json:"client_id"`
+}
+
+type tokenResponse struct {
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+	ExpiresIn    int64  `json:"expires_in"`
+	Error        string `json:"error"`
+}
+
+// exchangeLocked performs the refresh_token grant for prev and writes the
+// rotated token back to the file. The caller must hold s.mu.
+func (s *credStore) exchangeLocked(ctx context.Context, prev oauthCreds) error {
+	body, err := json.Marshal(refreshRequest{
+		GrantType:    "refresh_token",
+		RefreshToken: prev.RefreshToken,
+		ClientID:     s.clientID,
 	})
 	if err != nil {
 		return fmt.Errorf("encode refresh request: %w", err)
@@ -206,29 +234,33 @@ func (s *credStore) exchangeLocked(ctx context.Context, refreshToken string) err
 
 	resp, err := s.httpc.Do(req)
 	if err != nil {
-		return fmt.Errorf("post token endpoint: %w", err)
+		return fmt.Errorf("post token endpoint: %w", hardening.StripURL(err))
 	}
-	defer func() { _ = resp.Body.Close() }()
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	data, err := hardening.ReadBody(resp.Body, maxTokenResponse)
+	if err != nil {
+		return fmt.Errorf("token endpoint http %d: %w", resp.StatusCode, err)
+	}
+	var tr tokenResponse
+	decodeErr := json.Unmarshal(data, &tr)
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("token endpoint http %d: %s", resp.StatusCode, truncate(data, 200))
+		if decodeErr == nil && oauthErrorCode.MatchString(tr.Error) {
+			return fmt.Errorf("token endpoint http %d: %s", resp.StatusCode, tr.Error)
+		}
+		return fmt.Errorf("token endpoint http %d", resp.StatusCode)
 	}
-
-	var tr struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-		ExpiresIn    int64  `json:"expires_in"`
-	}
-	if err := json.Unmarshal(data, &tr); err != nil {
-		return fmt.Errorf("decode token response: %w", err)
+	if decodeErr != nil {
+		return fmt.Errorf("decode token response: %w", decodeErr)
 	}
 	if tr.AccessToken == "" {
 		return errors.New("token response missing access_token")
 	}
+	if tr.ExpiresIn < 0 {
+		return fmt.Errorf("token response has negative expires_in %d", tr.ExpiresIn)
+	}
 
 	newRefresh := tr.RefreshToken
 	if newRefresh == "" {
-		newRefresh = refreshToken // server did not rotate the refresh token
+		newRefresh = prev.RefreshToken // server did not rotate the refresh token
 	}
 	// Anthropic returns expires_in; if it is ever absent, re-check in an hour
 	// rather than treating the token as immediately stale (which would loop).
@@ -238,45 +270,73 @@ func (s *credStore) exchangeLocked(ctx context.Context, refreshToken string) err
 	}
 	newExpMs := s.now().Add(ttl).UnixMilli()
 
-	if err := s.writeRefreshed(tr.AccessToken, newRefresh, newExpMs); err != nil {
+	written, err := s.writeRefreshed(prev, tr.AccessToken, newRefresh, newExpMs)
+	if err != nil {
 		return err
 	}
 	if s.log != nil {
-		s.log.Info("refreshed claude oauth token", "expiresAt", msToTime(newExpMs).Format(time.RFC3339))
+		if written {
+			s.log.Info("refreshed claude oauth token", "expiresAt", msToTime(newExpMs).Format(time.RFC3339))
+		} else {
+			s.log.Info("claude credentials changed during refresh; keeping the file's newer token")
+		}
 	}
 	return nil
 }
 
 // writeRefreshed rewrites only the three OAuth token fields, preserving every
-// other key in the file (scopes, subscriptionType, …). It decodes with
-// UseNumber so large integers (expiresAt) round-trip exactly instead of being
-// mangled into float scientific notation, then writes atomically at 0600.
-func (s *credStore) writeRefreshed(access, refresh string, expMs int64) error {
+// other key in the file (scopes, subscriptionType, …) with its value unchanged
+// (the JSON is re-indented and top-level keys come out sorted). The file is
+// re-read first: if its refresh token or expiry no longer match prev, another
+// writer (normally the official claude CLI) renewed the token meanwhile, and its
+// newer file is kept instead of being overwritten (written=false). The write is
+// atomic at 0600. A residual window remains between this check and the rename;
+// closing it would need a lock the CLI does not take.
+func (s *credStore) writeRefreshed(prev oauthCreds, access, refresh string, expMs int64) (written bool, err error) {
 	data, err := os.ReadFile(s.path)
 	if err != nil {
-		return fmt.Errorf("read credentials file: %w", err)
+		return false, fmt.Errorf("read credentials file: %w", err)
 	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	var root map[string]any
-	if err := dec.Decode(&root); err != nil {
-		return fmt.Errorf("parse credentials file: %w", err)
+	cur, err := parseCreds(data)
+	if err != nil {
+		return false, err
+	}
+	if cur.RefreshToken != prev.RefreshToken || cur.ExpiresAt != prev.ExpiresAt {
+		return false, nil
 	}
 
-	oauth, ok := root["claudeAiOauth"].(map[string]any)
-	if !ok {
-		oauth = map[string]any{}
-		root["claudeAiOauth"] = oauth
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(data, &root); err != nil {
+		return false, fmt.Errorf("parse credentials file: %w", err)
 	}
-	oauth["accessToken"] = access
-	oauth["refreshToken"] = refresh
-	oauth["expiresAt"] = json.Number(strconv.FormatInt(expMs, 10))
+	oauth := map[string]json.RawMessage{}
+	if raw, ok := root["claudeAiOauth"]; ok {
+		if err := json.Unmarshal(raw, &oauth); err != nil {
+			return false, fmt.Errorf("parse claudeAiOauth: %w", err)
+		}
+	}
+	for key, v := range map[string]string{"accessToken": access, "refreshToken": refresh} {
+		enc, err := json.Marshal(v)
+		if err != nil {
+			return false, fmt.Errorf("encode %s: %w", key, err)
+		}
+		oauth[key] = enc
+	}
+	oauth["expiresAt"] = json.RawMessage(strconv.FormatInt(expMs, 10))
+	enc, err := json.Marshal(oauth)
+	if err != nil {
+		return false, fmt.Errorf("encode claudeAiOauth: %w", err)
+	}
+	root["claudeAiOauth"] = enc
 
 	out, err := json.MarshalIndent(root, "", "  ")
 	if err != nil {
-		return fmt.Errorf("encode credentials: %w", err)
+		return false, fmt.Errorf("encode credentials: %w", err)
 	}
-	return atomicWrite(s.path, out, 0o600)
+	if err := hardening.WriteFileAtomic(s.path, out, 0o600); err != nil {
+		return false, fmt.Errorf("write credentials file: %w", err)
+	}
+	return true, nil
 }
 
 func (s *credStore) readCreds() (oauthCreds, error) {
@@ -287,6 +347,10 @@ func (s *credStore) readCreds() (oauthCreds, error) {
 	if err != nil {
 		return oauthCreds{}, fmt.Errorf("read credentials file: %w", err)
 	}
+	return parseCreds(data)
+}
+
+func parseCreds(data []byte) (oauthCreds, error) {
 	var c struct {
 		ClaudeAiOauth struct {
 			AccessToken  string `json:"accessToken"`
@@ -323,41 +387,6 @@ func msToTime(ms int64) time.Time {
 		return time.Time{}
 	}
 	return time.UnixMilli(ms)
-}
-
-// atomicWrite writes data to a temp file in the target directory and renames it
-// into place, so a concurrent reader never sees a half-written credentials file.
-func atomicWrite(path string, data []byte, perm os.FileMode) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".credentials-*.tmp")
-	if err != nil {
-		return fmt.Errorf("create temp file: %w", err)
-	}
-	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }() // no-op once the rename succeeds
-
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write temp file: %w", err)
-	}
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("chmod temp file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp file: %w", err)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return fmt.Errorf("rename temp file: %w", err)
-	}
-	return nil
-}
-
-func truncate(b []byte, n int) string {
-	s := string(bytes.TrimSpace(b))
-	if len(s) > n {
-		return s[:n] + "…"
-	}
-	return s
 }
 
 func orDefault(v, def string) string {

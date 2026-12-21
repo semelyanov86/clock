@@ -13,14 +13,17 @@ import (
 // drawHeader draws the fixed top section (native-clock region kept clear, date,
 // current weather, and the 3-hour / 3-day forecast strip) and returns the y of
 // its bottom edge.
-func (r *Renderer) drawHeader(dc *gg.Context, snap model.Snapshot, frame int) float64 {
-	_ = frame // the header does not rotate
-
+func (r *Renderer) drawHeader(dc *gg.Context, snap model.Snapshot) float64 {
 	// Panel A: clock region + date + current weather.
 	fillPanel(dc, 20, 20, 760, 270, 22)
 
 	r.drawDate(dc, snap.Generated)
-	r.drawWeatherNow(dc, snap.Weather)
+	weatherOK := fresh(snap.Weather.Freshness, snap.Generated)
+	if weatherOK {
+		r.drawWeatherNow(dc, snap.Weather)
+	} else {
+		r.drawWeatherMissing(dc)
+	}
 
 	// Panel B: forecast strip (hours | days).
 	fillPanel(dc, 20, 302, 760, 124, 18)
@@ -29,8 +32,30 @@ func (r *Renderer) drawHeader(dc *gg.Context, snap model.Snapshot, frame int) fl
 	dc.DrawLine(400, 322, 400, 406)
 	dc.Stroke()
 
-	r.drawForecast(dc, snap.Weather)
+	if weatherOK {
+		r.drawForecast(dc, snap.Weather)
+	}
 	return 426
+}
+
+// drawWeatherMissing keeps the weather row's shape with placeholders instead
+// of drawing zeros (0° and code 0 "clear" would read as a real reading).
+func (r *Renderer) drawWeatherMissing(dc *gg.Context) {
+	r.text(dc, "—", 126, 228, 0, fontBold, 64, theme.muted)
+	r.text(dc, "нет данных", 250, 228, 0, fontBold, 22, theme.muted)
+	r.headerStat(dc, 466, "ОЩУЩ.", "—")
+	r.headerStat(dc, 578, "ВЛАЖН.", "—")
+	r.headerStat(dc, 698, "ВЕТЕР", "—")
+	r.headerDividers(dc)
+}
+
+func (r *Renderer) headerDividers(dc *gg.Context) {
+	dc.SetHexColor(theme.strokeSoft)
+	dc.SetLineWidth(1.5)
+	for _, dx := range []float64{416, 517, 639} {
+		dc.DrawLine(dx, 214, dx, 256)
+		dc.Stroke()
+	}
 }
 
 func (r *Renderer) drawDate(dc *gg.Context, generated time.Time) {
@@ -55,23 +80,22 @@ func (r *Renderer) drawWeatherNow(dc *gg.Context, w model.Weather) {
 	_, label := model.DescribeWMO(w.Now.Code)
 	labelSize := r.fitSize(dc, label, fontBold, 26, 18, 150)
 	r.text(dc, label, 250, 212, 0, fontBold, labelSize, theme.accent2)
-	city := w.City
-	if city == "" {
-		city = "—"
+	switch {
+	case w.Stale:
+		// The reading is old: say so where the city goes.
+		r.staleChip(dc, 250, 250, 0)
+	case w.City != "":
+		r.text(dc, r.fit(dc, w.City, fontRegular, 24, 150), 250, 250, 0, fontRegular, 24, theme.muted)
+	default:
+		r.text(dc, "—", 250, 250, 0, fontRegular, 24, theme.muted)
 	}
-	r.text(dc, r.fit(dc, city, fontRegular, 24, 150), 250, 250, 0, fontRegular, 24, theme.muted)
 
 	// HUD readout cluster: three labelled stats, fenced off from the weather block
 	// and from each other by hairline dividers, far more legible at a distance.
 	r.headerStat(dc, 466, "ОЩУЩ.", roundTemp(w.Now.FeelsC))
 	r.headerStat(dc, 578, "ВЛАЖН.", strconv.Itoa(w.Now.Humidity)+"%")
 	r.headerStat(dc, 698, "ВЕТЕР", formatWind(w.Now.WindKmh))
-	dc.SetHexColor(theme.strokeSoft)
-	dc.SetLineWidth(1.5)
-	for _, dx := range []float64{416, 517, 639} {
-		dc.DrawLine(dx, 214, dx, 256)
-		dc.Stroke()
-	}
+	r.headerDividers(dc)
 }
 
 // headerStat draws one small instrument-cluster reading: an uppercase caption

@@ -9,17 +9,30 @@ import (
 
 // drawCalendar draws the month grid for the date t (Monday-first, Russian
 // headers, current day highlighted) within area and returns its bottom y.
+const (
+	calHeaderH = 38
+	calRowH    = 50
+)
+
+// calendarRows is the number of week rows the month of t needs (4–6).
+func calendarRows(t time.Time) int {
+	first := time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, t.Location())
+	daysInMonth := first.AddDate(0, 1, 0).AddDate(0, 0, -1).Day()
+	return max(1, (mondayIndex(first.Weekday())+daysInMonth+6)/7)
+}
+
+// calendarBottom is the y below a calendar drawn at top for the month of t.
+func calendarBottom(top float64, t time.Time) float64 {
+	return top + calHeaderH + float64(calendarRows(t))*calRowH + 6
+}
+
 func (r *Renderer) drawCalendar(dc *gg.Context, area rect, t time.Time) float64 {
-	const headerH = 38
-	const rowH = 50
+	const headerH = calHeaderH
+	const rowH = calRowH
 
 	first := time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, t.Location())
 	firstCol := mondayIndex(first.Weekday())
 	daysInMonth := first.AddDate(0, 1, 0).AddDate(0, 0, -1).Day()
-	rows := (firstCol + daysInMonth + 6) / 7
-	if rows < 1 {
-		rows = 1
-	}
 
 	colW := area.w / 7
 
@@ -66,5 +79,5 @@ func (r *Renderer) drawCalendar(dc *gg.Context, area rect, t time.Time) float64 
 		r.text(dc, strconv.Itoa(day), cx, cy, 0.5, fontBold, 24, hex)
 	}
 
-	return gridTop + float64(rows)*rowH + 6
+	return calendarBottom(area.y, t)
 }

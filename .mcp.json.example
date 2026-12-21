@@ -1,5 +1,5 @@
 {
-  "_comment": "Template for .mcp.json. Build the server first: cd tools/mcp-divoom-lan && npm run build (dist/ is git-ignored). Set the device host to your own LAN IP. Security guardrails: DIVOOM_ALLOWED_HOSTS restricts per-call target.host (defaults to DIVOOM_DEVICE_HOST); DIVOOM_ASSET_ROOT (optional) confines readable file paths; DIVOOM_MAX_UPLOAD_BYTES caps file size.",
+  "_comment": "Template for .mcp.json. Build the server first: cd tools/mcp-divoom-lan && npm ci && npm run build (dist/ is git-ignored). Set the device host to your own LAN IP. Security guardrails: DIVOOM_ALLOWED_HOSTS lists the only device targets (host = host on DIVOOM_DEVICE_PORT, or host:port; empty = DIVOOM_DEVICE_HOST:DIVOOM_DEVICE_PORT); redirects are never followed. DIVOOM_ASSET_ROOT must be a dedicated directory holding only images/bundles to upload (never the project root: it holds .env) — file tools are disabled while it is unset. DIVOOM_MAX_UPLOAD_BYTES caps uploads, DIVOOM_MAX_RESPONSE_BYTES (default 4 MiB) caps device answers.",
   "mcpServers": {
     "divoom-lan": {
       "type": "stdio",
@@ -12,7 +12,7 @@
         "DIVOOM_DEVICE_PORT": "9000",
         "DIVOOM_TIMEOUT_MS": "45000",
         "DIVOOM_ALLOWED_HOSTS": "192.168.178.45",
-        "DIVOOM_ASSET_ROOT": "/data/web/clock",
+        "DIVOOM_ASSET_ROOT": "/data/web/clock/assets/divoom",
         "DIVOOM_MAX_UPLOAD_BYTES": "10485760"
       }
     }

@@ -1,19 +1,24 @@
 package config
 
 import (
+	"strings"
 	"testing"
 )
 
-func TestLoadValidDefaults(t *testing.T) {
-	// A minimal valid environment. The credential variables are cleared
-	// explicitly: `task` loads .env into the test process, so a developer with real
-	// secrets on disk would otherwise see this fail.
-	t.Setenv("DIVOOM_DEVICE_HOST", "192.168.178.45")
-	for _, key := range []string{"FREEDOM_LOGIN", "FREEDOM_PASSWORD", "FAVQS_API_TOKEN"} {
-		t.Setenv(key, "")
-	}
+// envMap is an isolated environment for LoadFrom: tests never read the
+// developer's real environment (which `task` may have filled from .env).
+type envMap map[string]string
 
-	c, err := Load()
+func (m envMap) lookup(key string) (string, bool) {
+	v, ok := m[key]
+	return v, ok
+}
+
+func load(env envMap) (Config, error) { return LoadFrom(env.lookup) }
+
+func TestLoadValidDefaults(t *testing.T) {
+	t.Parallel()
+	c, err := load(envMap{})
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -38,6 +43,28 @@ func TestLoadValidDefaults(t *testing.T) {
 	if c.Intervals.Antigravity <= 0 {
 		t.Errorf("Antigravity interval not defaulted: %v", c.Intervals.Antigravity)
 	}
+	if c.Freedom.ViewOnly {
+		t.Error("FREEDOM_VIEW_ONLY default must stay false (positions need a full session)")
+	}
+	if c.Claude.CredentialsPath != "" {
+		t.Errorf("CredentialsPath without HOME = %q, want empty", c.Claude.CredentialsPath)
+	}
+}
+
+// TestLoadIgnoresProcessEnvironment proves the loader reads only the injected
+// lookup: a hostile process environment cannot change the result.
+func TestLoadIgnoresProcessEnvironment(t *testing.T) {
+	t.Setenv("CODEX_USAGE_ENABLED", "true")
+	t.Setenv("BRIGHTNESS_SCHEDULE", "09:00=9")
+	t.Setenv("FREEDOM_LOGIN", "someone")
+	c, err := load(envMap{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.HasCodex() || c.HasFreedom() || len(c.BrightnessSchedule) != 5 {
+		t.Errorf("process environment leaked into LoadFrom: codex=%v freedom=%v schedule=%v",
+			c.HasCodex(), c.HasFreedom(), c.BrightnessSchedule)
+	}
 }
 
 func TestLoadInvalidValuesAreErrors(t *testing.T) {
@@ -53,6 +80,10 @@ func TestLoadInvalidValuesAreErrors(t *testing.T) {
 		{"lon out of range", "WEATHER_LON", "-999"},
 		{"bad bool", "FREEDOM_LOG_BODIES", "maybe"},
 		{"bad api url", "FREEDOM_API_URL", "ftp://example.com"},
+		{"plain http api url", "FREEDOM_API_URL", "http://tradernet.com/api"},
+		{"negative clock id", "DIVOOM_CLOCK_ID", "-3"},
+		{"negative alt clock id", "DIVOOM_CLOCK_ID_B", "-1"},
+		{"non-numeric clock id", "DIVOOM_CLOCK_ID", "abc"},
 		{"bad timezone", "CLOCK_TZ", "Mars/Phobos"},
 		{"bad brightness entry", "BRIGHTNESS_SCHEDULE", "04:00"},
 		{"bad brightness level", "BRIGHTNESS_SCHEDULE", "04:00=200"},
@@ -73,20 +104,200 @@ func TestLoadInvalidValuesAreErrors(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("DIVOOM_DEVICE_HOST", "192.168.178.45")
-			t.Setenv(tt.key, tt.val)
-			if _, err := Load(); err == nil {
+			t.Parallel()
+			if _, err := load(envMap{tt.key: tt.val}); err == nil {
 				t.Fatalf("expected error for %s=%q", tt.key, tt.val)
 			}
 		})
 	}
 }
 
-func TestLoadCodexUsageEnabled(t *testing.T) {
-	t.Setenv("CODEX_USAGE_ENABLED", "true")
-	t.Setenv("CODEX_BIN", "/home/sergey/.local/bin/codex")
+func TestLoadClockIDPairs(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		a, b    string
+		wantErr string
+	}{
+		{name: "both unset create on demand"},
+		{name: "distinct pinned", a: "7", b: "8"},
+		{name: "only A pinned", a: "7"},
+		{name: "equal positive ids", a: "7", b: "7", wantErr: "must differ"},
+		{name: "negative A", a: "-3", b: "7", wantErr: "DIVOOM_CLOCK_ID must be >= 0"},
+		{name: "negative B", a: "7", b: "-2", wantErr: "DIVOOM_CLOCK_ID_B must be >= 0"},
+		{name: "only B pinned", b: "8", wantErr: "pin DIVOOM_CLOCK_ID first"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			env := envMap{}
+			if tt.a != "" {
+				env["DIVOOM_CLOCK_ID"] = tt.a
+			}
+			if tt.b != "" {
+				env["DIVOOM_CLOCK_ID_B"] = tt.b
+			}
+			_, err := load(env)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Load: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("Load error = %v, want it to mention %q", err, tt.wantErr)
+			}
+		})
+	}
+}
 
-	c, err := Load()
+func TestLoadExternalURLsRequireHTTPS(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		env     envMap
+		wantErr bool
+	}{
+		{name: "loopback http freedom for tests", env: envMap{"FREEDOM_API_URL": "http://127.0.0.1:8080/api"}},
+		{name: "remote http freedom", env: envMap{"FREEDOM_API_URL": "http://example.com/api"}, wantErr: true},
+		{name: "remote http claude", env: envMap{"CLAUDE_USAGE_ENABLED": "true", "CLAUDE_CREDENTIALS_PATH": "/c", "CLAUDE_API_URL": "http://example.com"}, wantErr: true},
+		{name: "remote http oauth", env: envMap{"CLAUDE_USAGE_ENABLED": "true", "CLAUDE_CREDENTIALS_PATH": "/c", "CLAUDE_OAUTH_REFRESH": "true", "CLAUDE_OAUTH_TOKEN_URL": "http://example.com/token"}, wantErr: true},
+		{name: "https everywhere", env: envMap{"CLAUDE_USAGE_ENABLED": "true", "CLAUDE_CREDENTIALS_PATH": "/c", "CLAUDE_OAUTH_REFRESH": "true"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := load(tt.env); (err != nil) != tt.wantErr {
+				t.Fatalf("Load error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// TestURLErrorsDoNotEchoTheURL pins the review's R09 finding: a rejected URL —
+// which may embed a token in its query or userinfo — is named by its variable,
+// never echoed into the startup error that lands in the journal.
+func TestURLErrorsDoNotEchoTheURL(t *testing.T) {
+	t.Parallel()
+	for name, raw := range map[string]string{
+		"remote http with token": "http://example.com/api?token=URL-MARKER",
+		"userinfo":               "https://user:URL-MARKER@example.com/api",
+		"malformed":              "https://exa mple.com/URL-MARKER%zz",
+		"wrong scheme":           "ftp://example.com/URL-MARKER",
+	} {
+		_, err := load(envMap{"FREEDOM_API_URL": raw})
+		if err == nil {
+			t.Errorf("%s: accepted", name)
+			continue
+		}
+		if strings.Contains(err.Error(), "URL-MARKER") {
+			t.Errorf("%s: error echoes the URL: %v", name, err)
+		}
+		if !strings.Contains(err.Error(), "FREEDOM_API_URL") {
+			t.Errorf("%s: error does not name the variable: %v", name, err)
+		}
+	}
+}
+
+func TestLoadStateDir(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		env     envMap
+		want    string
+		wantErr bool
+	}{
+		{name: "unset disables persistence", env: envMap{}},
+		{name: "systemd StateDirectory", env: envMap{"STATE_DIRECTORY": "/var/lib/clock:/var/lib/other"}, want: "/var/lib/clock"},
+		{name: "explicit wins", env: envMap{"STATE_DIRECTORY": "/var/lib/clock", "CLOCK_STATE_DIR": "/srv/clock"}, want: "/srv/clock"},
+		{name: "relative rejected", env: envMap{"CLOCK_STATE_DIR": "state"}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			c, err := load(tt.env)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("Load error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if err == nil && c.StateDir != tt.want {
+				t.Errorf("StateDir = %q, want %q", c.StateDir, tt.want)
+			}
+		})
+	}
+}
+
+// TestLoadMarketsCapacity pins the review's D19 follow-up: more symbols than
+// the markets page has cards for is a configuration error, not a silent cut.
+func TestLoadMarketsCapacity(t *testing.T) {
+	t.Parallel()
+	if _, err := load(envMap{"FREEDOM_ETF_SYMBOLS": "A,B,C,D,E"}); err == nil || !strings.Contains(err.Error(), "FREEDOM_ETF_SYMBOLS") {
+		t.Errorf("5 ETFs: err = %v, want a capacity error", err)
+	}
+	if _, err := load(envMap{"FREEDOM_FX_SYMBOLS": "A/B,C/D,E/F,G/H"}); err == nil || !strings.Contains(err.Error(), "FREEDOM_FX_SYMBOLS") {
+		t.Errorf("4 FX pairs: err = %v, want a capacity error", err)
+	}
+	if _, err := load(envMap{"FREEDOM_ETF_SYMBOLS": "A,B,C,D", "FREEDOM_FX_SYMBOLS": "A/B,C/D,E/F"}); err != nil {
+		t.Errorf("full page: %v", err)
+	}
+}
+
+// TestLoadSchedulePresence pins the documented contract: an unset schedule takes
+// the default, a set-but-empty (or blank) one disables the scheduler, and a
+// malformed one is an error.
+func TestLoadSchedulePresence(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name           string
+		env            envMap
+		wantBrightness int
+		wantAmbient    int
+		wantErr        bool
+	}{
+		{name: "unset uses defaults", env: envMap{}, wantBrightness: 5, wantAmbient: 2},
+		{name: "empty disables", env: envMap{"BRIGHTNESS_SCHEDULE": "", "AMBIENT_SCHEDULE": ""}},
+		{name: "blank disables", env: envMap{"BRIGHTNESS_SCHEDULE": "   ", "AMBIENT_SCHEDULE": " \t "}},
+		{name: "explicit", env: envMap{"BRIGHTNESS_SCHEDULE": "06:00=10", "AMBIENT_SCHEDULE": "07:00=on"}, wantBrightness: 1, wantAmbient: 1},
+		{name: "malformed brightness", env: envMap{"BRIGHTNESS_SCHEDULE": "06:00"}, wantErr: true},
+		{name: "malformed ambient", env: envMap{"AMBIENT_SCHEDULE": "07:00=blue"}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			c, err := load(tt.env)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("expected an error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if len(c.BrightnessSchedule) != tt.wantBrightness || len(c.Ambient.Schedule) != tt.wantAmbient {
+				t.Errorf("schedules = %d brightness / %d ambient points, want %d / %d",
+					len(c.BrightnessSchedule), len(c.Ambient.Schedule), tt.wantBrightness, tt.wantAmbient)
+			}
+		})
+	}
+}
+
+func TestLoadDefaultCredentialsPathFromHome(t *testing.T) {
+	t.Parallel()
+	c, err := load(envMap{"HOME": "/home/u"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Claude.CredentialsPath != "/home/u/.claude/.credentials.json" {
+		t.Errorf("CredentialsPath = %q", c.Claude.CredentialsPath)
+	}
+	if _, err := load(envMap{"CLAUDE_USAGE_ENABLED": "true"}); err == nil {
+		t.Error("enabled Claude widget without HOME or CLAUDE_CREDENTIALS_PATH must be an error")
+	}
+}
+
+func TestLoadCodexUsageEnabled(t *testing.T) {
+	t.Parallel()
+	c, err := load(envMap{"CODEX_USAGE_ENABLED": "true", "CODEX_BIN": "/home/sergey/.local/bin/codex"})
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -112,10 +323,8 @@ func TestLoadAntigravityUsage(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("ANTIGRAVITY_USAGE_ENABLED", tt.enabled)
-			t.Setenv("ANTIGRAVITY_BIN", tt.bin)
-
-			c, err := Load()
+			t.Parallel()
+			c, err := load(envMap{"ANTIGRAVITY_USAGE_ENABLED": tt.enabled, "ANTIGRAVITY_BIN": tt.bin})
 			if err != nil {
 				t.Fatalf("Load: %v", err)
 			}
@@ -130,8 +339,8 @@ func TestLoadAntigravityUsage(t *testing.T) {
 }
 
 func TestLoadDefaultBrightnessSchedule(t *testing.T) {
-	t.Setenv("DIVOOM_DEVICE_HOST", "192.168.178.45")
-	c, err := Load()
+	t.Parallel()
+	c, err := load(envMap{})
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -147,8 +356,8 @@ func TestLoadDefaultBrightnessSchedule(t *testing.T) {
 }
 
 func TestLoadDefaultAmbientSchedule(t *testing.T) {
-	t.Setenv("DIVOOM_DEVICE_HOST", "192.168.178.45")
-	c, err := Load()
+	t.Parallel()
+	c, err := load(envMap{})
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -240,11 +449,8 @@ func TestParseBrightnessSchedule(t *testing.T) {
 }
 
 func TestLoadCredentialsDetected(t *testing.T) {
-	t.Setenv("FREEDOM_LOGIN", "user@example.com")
-	t.Setenv("FREEDOM_PASSWORD", "secret")
-	t.Setenv("FAVQS_API_TOKEN", "tok")
-
-	c, err := Load()
+	t.Parallel()
+	c, err := load(envMap{"FREEDOM_LOGIN": "user@example.com", "FREEDOM_PASSWORD": "secret", "FAVQS_API_TOKEN": "tok"})
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}

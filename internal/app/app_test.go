@@ -3,9 +3,11 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -37,15 +39,28 @@ type fakeRenderer struct{}
 
 func (fakeRenderer) Render(_ model.Snapshot, _ int) ([]byte, error) { return []byte{0xFF, 0xD8}, nil }
 
+// fakeDevice records every call. It is safe for concurrent use, as Run drives
+// it from the frame loop and the schedulers at once, and it honours ctx like
+// the real client.
 type fakeDevice struct {
+	mu                        sync.Mutex
 	creates, patches, selects int
 	lastClockID               int
+	onScreen                  int   // dial currently shown (0 = unknown)
+	noopSelects               int   // selects of the dial already on screen
 	patchIDs, selectIDs       []int // ids in call order, to assert the alternation
 	brightness                []int
 	setCalls                  int
-	failSetTimes              int    // return an error on the first N SetBrightness calls
-	failPatchTimes            int    // return an error on the first N PatchDialBg calls
-	onoffs                    []bool // sequence of OnOffScreen calls (true=on)
+	failSetTimes              int             // return an error on the first N SetBrightness calls
+	failPatchTimes            int             // return an error on the first N PatchDialBg calls
+	failPatchID               int             // PatchDialBg of this id always fails
+	failSelectID              int             // SetClockSelect of this id always fails
+	failCurrent               bool            // CurrentClockID fails
+	failOnTimes               int             // fail the first N "screen on" calls
+	onCalls                   int             // "screen on" attempts
+	onoffs                    []bool          // sequence of accepted OnOffScreen calls (true=on)
+	onOff                     func(bool)      // hook run on every OnOffScreen call
+	createID                  func(n int) int // id for the n-th create (default 554+n)
 
 	ambient        []divoom.AmbientLight // sequence of accepted SetAmbientLight states
 	ambientState   divoom.AmbientLight   // what GetAmbientLight reports
@@ -53,14 +68,39 @@ type fakeDevice struct {
 	ambientSets    int
 	failAmbientSet int  // return an error on the first N SetAmbientLight calls
 	failAmbientGet bool // GetAmbientLight always fails
+
+	patchDelay   time.Duration // PatchDialBg waits this long (or until ctx ends)
+	currentReads int           // CurrentClockID calls
 }
 
-func (f *fakeDevice) Ping(context.Context) error { return nil }
-func (f *fakeDevice) OnOffScreen(_ context.Context, on bool) error {
+func (f *fakeDevice) Ping(ctx context.Context) error { return ctx.Err() }
+
+func (f *fakeDevice) OnOffScreen(ctx context.Context, on bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	if on {
+		f.onCalls++
+		if f.onCalls <= f.failOnTimes {
+			f.mu.Unlock()
+			return errors.New("simulated screen-on failure")
+		}
+	}
 	f.onoffs = append(f.onoffs, on)
+	f.mu.Unlock()
+	if f.onOff != nil {
+		f.onOff(on) // after the device applied the command
+	}
 	return nil
 }
-func (f *fakeDevice) SetBrightness(_ context.Context, level int) error {
+
+func (f *fakeDevice) SetBrightness(ctx context.Context, level int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.setCalls++
 	if f.setCalls <= f.failSetTimes {
 		return errors.New("simulated device error")
@@ -68,13 +108,22 @@ func (f *fakeDevice) SetBrightness(_ context.Context, level int) error {
 	f.brightness = append(f.brightness, level)
 	return nil
 }
+
 func (f *fakeDevice) GetBrightness(context.Context) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if len(f.brightness) == 0 {
 		return 0, nil
 	}
 	return f.brightness[len(f.brightness)-1], nil
 }
-func (f *fakeDevice) SetAmbientLight(_ context.Context, l divoom.AmbientLight) error {
+
+func (f *fakeDevice) SetAmbientLight(ctx context.Context, l divoom.AmbientLight) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.ambientSets++
 	if f.ambientSets <= f.failAmbientSet {
 		return errors.New("simulated ambient failure")
@@ -84,7 +133,12 @@ func (f *fakeDevice) SetAmbientLight(_ context.Context, l divoom.AmbientLight) e
 	return nil
 }
 
-func (f *fakeDevice) GetAmbientLight(context.Context) (divoom.AmbientLight, error) {
+func (f *fakeDevice) GetAmbientLight(ctx context.Context) (divoom.AmbientLight, error) {
+	if err := ctx.Err(); err != nil {
+		return divoom.AmbientLight{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.ambientGets++
 	if f.failAmbientGet {
 		return divoom.AmbientLight{}, errors.New("simulated read failure")
@@ -92,29 +146,82 @@ func (f *fakeDevice) GetAmbientLight(context.Context) (divoom.AmbientLight, erro
 	return f.ambientState, nil
 }
 
-func (f *fakeDevice) CreateLocalClock(context.Context, string, []map[string]any, []string, []byte) (int, error) {
+func (f *fakeDevice) CreateLocalClock(ctx context.Context, _ string, items []divoom.ClockItem, _ []string, _ []byte) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if len(items) != 1 || items[0].Disp != 4 || items[0].Transp != 100 {
+		return 0, fmt.Errorf("unexpected native clock layer %+v", items)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.creates++
+	if f.createID != nil {
+		return f.createID(f.creates), nil
+	}
 	return 554 + f.creates, nil // distinct id per dial: 555, 556, …
 }
-func (f *fakeDevice) PatchDialBg(_ context.Context, clockID int, _ []byte) error {
+
+func (f *fakeDevice) PatchDialBg(ctx context.Context, clockID int, _ []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	delay := f.patchDelay
+	f.mu.Unlock()
+	if delay > 0 {
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.patches++
 	f.lastClockID = clockID
 	f.patchIDs = append(f.patchIDs, clockID)
-	if f.patches <= f.failPatchTimes {
+	if f.patches <= f.failPatchTimes || clockID == f.failPatchID {
 		return errors.New("simulated upload failure")
 	}
 	return nil
 }
-func (f *fakeDevice) SetClockSelect(_ context.Context, clockID int) error {
+
+func (f *fakeDevice) SetClockSelect(ctx context.Context, clockID int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.selects++
 	f.lastClockID = clockID
 	f.selectIDs = append(f.selectIDs, clockID)
+	if clockID == f.failSelectID {
+		return errors.New("simulated select failure")
+	}
+	if clockID == f.onScreen {
+		f.noopSelects++
+	}
+	f.onScreen = clockID
 	return nil
+}
+
+func (f *fakeDevice) CurrentClockID(ctx context.Context) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.currentReads++
+	if f.failCurrent || f.onScreen == 0 {
+		return 0, errors.New("simulated read failure")
+	}
+	return f.onScreen, nil
 }
 
 func TestStoreSnapshotIsolation(t *testing.T) {
 	t.Parallel()
-	s := newStore()
+	s := newStore(config.Intervals{})
 	now := time.Now()
 
 	s.setMarkets([]model.Instrument{{Symbol: "A"}}, model.Instrument{}, nil)
@@ -372,7 +479,7 @@ func TestFrameRecoveryPowerCyclesDisplay(t *testing.T) {
 
 	fails := 0
 	for i := 0; i < 3; i++ {
-		fails = a.pushAndMaybeRecover(context.Background(), i, fails)
+		fails, _ = a.pushAndMaybeRecover(context.Background(), i, fails)
 	}
 	if len(dev.onoffs) != 2 || dev.onoffs[0] != false || dev.onoffs[1] != true {
 		t.Fatalf("after %d failures, onoffs = %v, want one off→on cycle", a.recoverAfter, dev.onoffs)
@@ -382,12 +489,13 @@ func TestFrameRecoveryPowerCyclesDisplay(t *testing.T) {
 	}
 
 	// Recovery must not fire again until another full run of failures.
-	fails = a.pushAndMaybeRecover(context.Background(), 0, fails)
-	fails = a.pushAndMaybeRecover(context.Background(), 1, fails)
+	fails, _ = a.pushAndMaybeRecover(context.Background(), 0, fails)
+	fails, _ = a.pushAndMaybeRecover(context.Background(), 1, fails)
 	if len(dev.onoffs) != 2 {
 		t.Fatalf("recovery fired before threshold: onoffs = %v", dev.onoffs)
 	}
-	a.pushAndMaybeRecover(context.Background(), 2, fails)
+	a.lastRecovery = time.Time{} // past the cooldown
+	_, _ = a.pushAndMaybeRecover(context.Background(), 2, fails)
 	if len(dev.onoffs) != 4 {
 		t.Fatalf("recovery did not fire on next threshold: onoffs = %v", dev.onoffs)
 	}
@@ -404,7 +512,7 @@ func TestFrameRecoveryResetsOnSuccess(t *testing.T) {
 
 	fails := 0
 	for i := 0; i < 3; i++ { // fail, fail, succeed
-		fails = a.pushAndMaybeRecover(context.Background(), i, fails)
+		fails, _ = a.pushAndMaybeRecover(context.Background(), i, fails)
 	}
 	if fails != 0 {
 		t.Fatalf("fail counter after a success = %d, want 0", fails)
@@ -455,7 +563,7 @@ func TestSetBrightnessRetriesThenSucceeds(t *testing.T) {
 	a := New(cfg, testLogger(), Deps{Device: dev})
 	a.retryInitial, a.retryMax, a.retryDeadline = time.Millisecond, time.Millisecond, time.Second
 
-	a.setBrightness(context.Background(), 7)
+	a.setBrightness(context.Background(), 7, time.Time{})
 
 	if dev.setCalls != 3 {
 		t.Errorf("setCalls = %d, want 3 (2 failures + 1 success)", dev.setCalls)
@@ -472,7 +580,7 @@ func TestSetBrightnessGivesUpAtDeadline(t *testing.T) {
 	a := New(cfg, testLogger(), Deps{Device: dev})
 	a.retryInitial, a.retryMax, a.retryDeadline = time.Millisecond, time.Millisecond, 20*time.Millisecond
 
-	a.setBrightness(context.Background(), 7)
+	a.setBrightness(context.Background(), 7, time.Time{})
 
 	if len(dev.brightness) != 0 {
 		t.Errorf("brightness = %v, want none applied", dev.brightness)
@@ -491,7 +599,7 @@ func TestSetBrightnessCancelStopsRetry(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
 	defer cancel()
-	a.setBrightness(ctx, 7) // must return on ctx cancel, not run to the 1h deadline
+	a.setBrightness(ctx, 7, time.Time{}) // must return on ctx cancel, not run to the 1h deadline
 
 	if dev.setCalls == 0 {
 		t.Error("expected at least one attempt")

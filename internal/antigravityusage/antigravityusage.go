@@ -10,10 +10,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
 
+	"github.com/semelyanov86/clock/internal/hardening"
 	"github.com/semelyanov86/clock/internal/model"
 )
 
@@ -22,6 +24,7 @@ const (
 	maxStdoutBytes         = 1 << 20
 	maxStderrBytes         = 16 << 10
 	waitDelay              = 2 * time.Second
+	maxDiagnosticRunes     = 200
 	fiveHourWindowDuration = 5 * time.Hour
 	weeklyWindowDuration   = 7 * 24 * time.Hour
 	statusSuccess          = "SUCCESS"
@@ -48,23 +51,34 @@ func New(binary string) *Client {
 }
 
 // Fetch runs the CLI's /usage command and returns the Gemini group's 5-hour
-// window as Primary and its weekly window as Secondary. CommandContext kills
-// the process on cancellation; WaitDelay bounds the wait for any helper process
-// that inherited the output pipes.
+// window as Primary and its weekly window as Secondary. agy runs in its own
+// process group: cancellation kills it together with the MCP helpers it
+// starts, helpers still alive after it exited are killed before Fetch returns,
+// and WaitDelay bounds the wait for pipes such a helper inherited. The CLI runs
+// with a minimal environment: the service's own secrets are not inherited.
 func (c *Client) Fetch(ctx context.Context) (model.ProviderUsage, error) {
 	cmd := exec.CommandContext(ctx, c.binary, "--prompt", "/usage", "--output-format", "json")
+	cmd.Env = hardening.ChildEnv(os.Environ(), "ANTIGRAVITY_", "GEMINI_", "GOOGLE_")
 	stdout := &cappedBuffer{limit: maxStdoutBytes}
 	stderr := &cappedBuffer{limit: maxStderrBytes}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	cmd.WaitDelay = waitDelay
+	reap := hardening.IsolateProcessGroup(cmd)
 
 	runErr := cmd.Run()
+	// agy's MCP helpers must not outlive the poll that started them.
+	reapErr := reap()
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return model.ProviderUsage{}, fmt.Errorf("query agy usage: %w", ctxErr)
 	}
-	if runErr != nil {
+	// ErrWaitDelay: agy itself exited cleanly but a helper it started still held
+	// the pipes. Its output is complete or it fails to parse below.
+	if runErr != nil && !errors.Is(runErr, exec.ErrWaitDelay) {
 		return model.ProviderUsage{}, withStderr("run agy /usage", runErr, stderr.String())
+	}
+	if reapErr != nil {
+		return model.ProviderUsage{}, reapErr
 	}
 	if stdout.overflow {
 		return model.ProviderUsage{}, errOutputTooLarge
@@ -168,18 +182,12 @@ func toUsageWindow(b bucket, duration time.Duration) (model.UsageWindow, error) 
 	}, nil
 }
 
-// summarize trims a CLI message to one bounded line for error context.
-func summarize(s string) string {
-	const maxLen = 200
-	runes := []rune(strings.Join(strings.Fields(s), " "))
-	if len(runes) > maxLen {
-		return string(runes[:maxLen]) + "…"
-	}
-	return string(runes)
-}
+// summarize trims a CLI message to one bounded, redacted line for error context.
+func summarize(s string) string { return hardening.Summarize(s, maxDiagnosticRunes) }
 
+// withStderr adds a bounded, redacted summary of the CLI's stderr.
 func withStderr(action string, err error, stderr string) error {
-	stderr = strings.TrimSpace(stderr)
+	stderr = summarize(stderr)
 	if stderr == "" {
 		return fmt.Errorf("%s: %w", action, err)
 	}

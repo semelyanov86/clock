@@ -16,22 +16,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The full CI gate (the same workflow pull requests run) must pass first.
   verify:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: stable
-          cache: true
-      - name: Vet
-        run: go vet ./...
-      - name: Test (race detector, shuffled order)
-        run: go test -race -shuffle=on ./...
-      - name: Lint
-        uses: golangci/golangci-lint-action@v7
-        with:
-          version: v2.15.0
+    uses: ./.github/workflows/ci.yml
 
   deploy:
     needs: verify
@@ -49,7 +36,7 @@ jobs:
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
             go build -trimpath -ldflags="-s -w" -o bin/clock-linux-amd64 ./cmd/clock
 
-      - name: Ship binary and restart service
+      - name: Ship binary, restart, verify, roll back on failure
         env:
           SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
@@ -60,12 +47,32 @@ jobs:
           printf '%s\n' "$SSH_KEY" > ~/.ssh/id_ed25519
           chmod 600 ~/.ssh/id_ed25519
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
-          # Atomic swap: upload beside the live binary, then move into place.
+          remote() { ssh -i ~/.ssh/id_ed25519 -o StrictHostKeyChecking=yes -o ConnectTimeout=20 "$DEPLOY_USER@$HOST" "$@"; }
+          dir=/var/www/clock/current
+
+          # Upload beside the live binary; deploy/remote-swap.sh does the swap,
+          # the health check and the rollback to the last verified release.
           scp -i ~/.ssh/id_ed25519 -o StrictHostKeyChecking=yes \
-            bin/clock-linux-amd64 "$DEPLOY_USER@$HOST:/var/www/clock/current/clock.new"
-          ssh -i ~/.ssh/id_ed25519 -o StrictHostKeyChecking=yes "$DEPLOY_USER@$HOST" 'set -e
-            mv /var/www/clock/current/clock.new /var/www/clock/current/clock
-            chmod +x /var/www/clock/current/clock
-            sudo systemctl restart clock
-            sleep 3
-            systemctl is-active clock'
+            bin/clock-linux-amd64 "$DEPLOY_USER@$HOST:$dir/clock.new"
+          scp -i ~/.ssh/id_ed25519 -o StrictHostKeyChecking=yes \
+            deploy/remote-swap.sh "$DEPLOY_USER@$HOST:$dir/remote-swap.sh"
+
+          # Detached from this SSH session: a dropped connection cannot stop
+          # the script between the swap and a rollback.
+          # Only the setsid command goes to the background, with every stream
+          # redirected, so ssh returns at once instead of waiting for it.
+          remote "rm -f $dir/.deploy-status; setsid nohup sh $dir/remote-swap.sh >$dir/.deploy-log 2>&1 </dev/null &"
+
+          # Follow the outcome. Restart (≤150s TimeoutStartSec) + 20s health
+          # window, twice when rolling back, fits well inside 8 minutes.
+          for _ in $(seq 1 96); do
+            sleep 5
+            status=$(remote "cat $dir/.deploy-status 2>/dev/null" || true)
+            case $status in
+              ok*) echo "$status"; exit 0 ;;
+              rolled-back*) echo "::error::new release was not healthy; $status"; exit 1 ;;
+              rollback-failed*) echo "::error::rollback failed, the service needs attention: $status"; exit 1 ;;
+            esac
+          done
+          echo "::error::no deploy outcome after 8 minutes; check $dir/.deploy-status on the server"
+          exit 1

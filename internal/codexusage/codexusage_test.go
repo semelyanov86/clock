@@ -302,3 +302,201 @@ func writeFakeCodex(t *testing.T, body string) string {
 	}
 	return path
 }
+
+// TestFetchCancellationWithLingeringGrandchild pins D01: a grandchild that
+// inherited stdout must not keep Fetch blocked after the context ends.
+func TestFetchCancellationWithLingeringGrandchild(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake executable uses /bin/sh")
+	}
+	binary := writeFakeCodex(t, `
+sleep 30 &
+read -r initialize
+sleep 30
+`)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	_, err := New(binary).Fetch(ctx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Fetch error = %v, want deadline exceeded", err)
+	}
+	if elapsed := time.Since(started); elapsed > 3*time.Second {
+		t.Errorf("Fetch returned after %v; a grandchild held it hostage", elapsed)
+	}
+}
+
+// TestFetchSucceedsDespiteLingeringGrandchild: a background helper that keeps
+// stdout open after the app-server answered must not stall a successful fetch
+// until the context deadline.
+func TestFetchSucceedsDespiteLingeringGrandchild(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake executable uses /bin/sh")
+	}
+	binary := writeFakeCodex(t, `
+sleep 30 &
+read -r initialize
+printf '%s\n' '{"id":1,"result":{}}'
+read -r initialized
+read -r limits
+printf '%s\n' '{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":10,"windowDurationMins":300}}}}'
+`)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	started := time.Now()
+	usage, err := New(binary).Fetch(ctx)
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if usage.Primary.Utilization != 0.10 {
+		t.Errorf("usage = %+v", usage)
+	}
+	if elapsed := time.Since(started); elapsed > 5*time.Second {
+		t.Errorf("Fetch took %v", elapsed)
+	}
+}
+
+// TestFetchKillsHelpersItLeavesBehind pins the review's D01 finding: a helper
+// the app-server started is killed before Fetch returns, on success and on
+// cancellation, instead of piling up one orphan per poll.
+func TestFetchKillsHelpersItLeavesBehind(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake executable uses /bin/sh")
+	}
+	answer := `
+read -r initialize
+printf '%s\n' '{"id":1,"result":{}}'
+read -r initialized
+read -r limits
+printf '%s\n' '{"id":2,"result":{"rateLimits":{"secondary":{"usedPercent":10,"windowDurationMins":10080}}}}'
+`
+	for name, tail := range map[string]string{"success": answer, "cancelled": "read -r initialize\nsleep 30\n"} {
+		t.Run(name, func(t *testing.T) {
+			pidFile := filepath.Join(t.TempDir(), "helper.pid")
+			binary := writeFakeCodex(t, "sleep 30 >/dev/null 2>&1 &\necho $! > '"+pidFile+"'\n"+tail)
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			if name == "cancelled" {
+				cancel()
+				ctx, cancel = context.WithTimeout(t.Context(), 300*time.Millisecond)
+			}
+			defer cancel()
+			_, err := New(binary).Fetch(ctx)
+			if (err == nil) != (name == "success") {
+				t.Fatalf("Fetch err = %v", err)
+			}
+			waitHelperGone(t, pidFile)
+		})
+	}
+}
+
+// waitHelperGone reads the helper's pid and waits until it no longer runs (a
+// zombie awaiting its new parent counts as gone).
+func waitHelperGone(t *testing.T, pidFile string) {
+	t.Helper()
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("pid file: %v", err)
+	}
+	pid := strings.TrimSpace(string(raw))
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		stat, err := os.ReadFile("/proc/" + pid + "/stat")
+		if errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		if err == nil {
+			fields := strings.Fields(string(stat[strings.LastIndexByte(string(stat), ')')+1:]))
+			if len(fields) > 0 && fields[0] == "Z" {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("helper %s still running after Fetch returned", pid)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestFetchChildEnvironmentIsMinimal pins R10: service secrets are not
+// inherited by the CLI, while its own CODEX_ settings are.
+func TestFetchChildEnvironmentIsMinimal(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake executable uses /bin/sh")
+	}
+	t.Setenv("FREEDOM_PASSWORD", "marker-secret")
+	t.Setenv("CODEX_HOME", "/tmp/codex-home-marker")
+	binary := writeFakeCodex(t, `
+read -r initialize
+if [ -n "${FREEDOM_PASSWORD:-}" ]; then
+  printf '%s\n' 'leaked FREEDOM_PASSWORD' >&2
+  exit 3
+fi
+if [ "${CODEX_HOME:-}" != /tmp/codex-home-marker ]; then
+  printf '%s\n' 'CODEX_HOME missing' >&2
+  exit 4
+fi
+printf '%s\n' '{"id":1,"result":{}}'
+read -r initialized
+read -r limits
+printf '%s\n' '{"id":2,"result":{"rateLimits":{"secondary":{"usedPercent":50,"windowDurationMins":10080}}}}'
+`)
+	usage, err := New(binary).Fetch(t.Context())
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if !usage.Secondary.Valid || usage.Secondary.Utilization != 0.5 {
+		t.Errorf("usage = %+v", usage)
+	}
+}
+
+func TestFetchRedactsStderr(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake executable uses /bin/sh")
+	}
+	binary := writeFakeCodex(t, `
+printf '%s\n' 'auth failed: Authorization: Bearer sk-abcdefghijklmnop token=very-secret-marker' >&2
+exit 2
+`)
+	_, err := New(binary).Fetch(t.Context())
+	if err == nil {
+		t.Fatal("want an error")
+	}
+	if strings.Contains(err.Error(), "very-secret-marker") || strings.Contains(err.Error(), "sk-abcdefghijklmnop") {
+		t.Errorf("error leaks a secret: %v", err)
+	}
+	if !strings.Contains(err.Error(), "auth failed") {
+		t.Errorf("error lost the human-readable cause: %v", err)
+	}
+}
+
+// TestParseResultRejectsUnknownWindows pins D25: windows of unknown length are
+// not reported as a successful (but empty) fetch.
+func TestParseResultRejectsUnknownWindows(t *testing.T) {
+	t.Parallel()
+	_, err := parseResult(json.RawMessage(`{"rateLimits":{"primary":{"usedPercent":10,"windowDurationMins":60},"secondary":{"usedPercent":5,"windowDurationMins":1440}}}`))
+	if err == nil {
+		t.Fatal("want an error for 1h/1d windows")
+	}
+	got, err := parseResult(json.RawMessage(`{"rateLimits":{"primary":{"usedPercent":10,"windowDurationMins":60},"secondary":{"usedPercent":5,"windowDurationMins":10080,"resetsAt":0}}}`))
+	if err != nil {
+		t.Fatalf("parseResult: %v", err)
+	}
+	if got.Primary.Valid || !got.Secondary.Valid || !got.Secondary.ResetAt.IsZero() {
+		t.Errorf("usage = %+v, want only the weekly window without a reset", got)
+	}
+	for _, raw := range []string{`{"rateLimits":{"primary":{"usedPercent":101}}}`, `{"rateLimits":{"primary":{"usedPercent":-1}}}`, `nope`} {
+		if _, err := parseResult(json.RawMessage(raw)); err == nil {
+			t.Errorf("parseResult(%s) accepted", raw)
+		}
+	}
+}
+
+func TestFetchMissingBinary(t *testing.T) {
+	t.Parallel()
+	if _, err := New(filepath.Join(t.TempDir(), "absent")).Fetch(t.Context()); err == nil {
+		t.Fatal("want a start error")
+	}
+	if New("  ").binary != defaultBinary {
+		t.Error("blank binary should default to codex")
+	}
+}

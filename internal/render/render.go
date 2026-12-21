@@ -7,11 +7,14 @@ package render
 import (
 	"bytes"
 	"fmt"
+	"image"
 	"image/color"
+	"image/draw"
 	"image/jpeg"
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fogleman/gg"
@@ -39,11 +42,20 @@ type rect struct {
 	x, y, w, h float64
 }
 
+// maxDataAge is how old a data block may be before it is hidden (see
+// model.MaxDataAge; the store applies the same limit to news and AI usage).
+const maxDataAge = model.MaxDataAge
+
 // Renderer draws dashboard frames. It is safe for sequential use by the frame
-// loop (faces are cached internally).
+// loop (faces and the static background are cached internally).
 type Renderer struct {
 	loc   *time.Location
 	fonts *fontSet
+
+	// bg is the static backdrop (gradient, glow, vignette), drawn once: it is
+	// the same on every frame and was most of the per-frame allocations.
+	bgOnce sync.Once
+	bg     *image.RGBA
 }
 
 // New creates a renderer. tz is the timezone used to render the date and
@@ -63,29 +75,83 @@ func New(tz string) (*Renderer, error) {
 // Render draws one frame and returns it encoded as JPEG. frame advances every
 // push; it selects the body page and cycles news/quote items.
 func (r *Renderer) Render(snap model.Snapshot, frame int) ([]byte, error) {
-	dc := gg.NewContext(CanvasW, CanvasH)
-	r.drawBackground(dc)
+	dc := gg.NewContextForRGBA(r.background())
 
-	headerBottom := r.drawHeader(dc, snap, frame)
+	headerBottom := r.drawHeader(dc, snap)
 
-	body := rect{x: 20, y: headerBottom + 14, w: CanvasW - 40, h: CanvasH - 20 - (headerBottom + 14) - 44}
+	body := bodyArea(headerBottom)
 
 	// The base pages always rotate; the AI-usage page joins the rotation when at
 	// least one provider has data (each usage widget is independently opt-in).
-	pages := []func(rect){
-		func(a rect) { r.pagePortfolio(dc, snap, a) },
-		func(a rect) { r.pageMarkets(dc, snap, a) },
-		func(a rect) { r.pageInfo(dc, snap, frame, a) },
-	}
+	pageCount := numPages
 	if hasUsage(snap) {
-		pages = append(pages, func(a rect) { r.pageAILimits(dc, snap, a) })
+		pageCount++
+	}
+	page, turn := rotation(frame, pageCount)
+	switch page {
+	case 0:
+		r.pagePortfolio(dc, snap, body)
+	case 1:
+		r.pageMarkets(dc, snap, body)
+	case 2:
+		r.pageInfo(dc, snap, turn, body)
+	default:
+		r.pageAILimits(dc, snap, body)
 	}
 
-	page := cycleIndex(frame, len(pages))
-	pages[page](body)
+	r.drawFooter(dc, snap, page, pageCount)
+	return encodeJPEG(dc.Image())
+}
 
-	r.drawFooter(dc, snap, page, len(pages))
-	return encodeJPEG(dc)
+// bodyArea is the page area under a header that ends at headerBottom.
+func bodyArea(headerBottom float64) rect {
+	return rect{x: 20, y: headerBottom + 14, w: CanvasW - 40, h: CanvasH - 20 - (headerBottom + 14) - 44}
+}
+
+// rotation maps a frame counter to the page shown and the number of completed
+// rotations. News and quotes advance once per turn, so every item gets its
+// time on the info page (indexing them by frame only ever showed the items
+// congruent to the info page's slot).
+func rotation(frame, pageCount int) (page, turn int) {
+	return cycleIndex(frame, pageCount), floorDiv(frame, pageCount)
+}
+
+// floorDiv divides rounding towards negative infinity, so negative frame
+// counters keep rotating in step.
+func floorDiv(a, b int) int {
+	q := a / b
+	if (a%b != 0) && ((a < 0) != (b < 0)) {
+		q--
+	}
+	return q
+}
+
+// background returns a fresh copy of the static backdrop to draw a frame on.
+func (r *Renderer) background() *image.RGBA {
+	r.bgOnce.Do(func() {
+		dc := gg.NewContext(CanvasW, CanvasH)
+		r.drawBackground(dc)
+		r.bg = imageRGBA(dc.Image())
+	})
+	img := image.NewRGBA(r.bg.Rect)
+	copy(img.Pix, r.bg.Pix)
+	return img
+}
+
+// imageRGBA returns img as *image.RGBA (what gg contexts are backed by).
+func imageRGBA(img image.Image) *image.RGBA {
+	if rgba, ok := img.(*image.RGBA); ok {
+		return rgba
+	}
+	out := image.NewRGBA(img.Bounds())
+	draw.Draw(out, out.Bounds(), img, img.Bounds().Min, draw.Src)
+	return out
+}
+
+// fresh reports whether a data block can be shown: it was fetched at least
+// once and is not older than maxDataAge at frame time.
+func fresh(f model.Freshness, now time.Time) bool {
+	return f.Available() && now.Sub(f.Updated) <= maxDataAge
 }
 
 // hasUsage reports whether any AI provider has limits to show, which decides
@@ -125,7 +191,9 @@ func (r *Renderer) drawBackground(dc *gg.Context) {
 
 func (r *Renderer) drawFooter(dc *gg.Context, snap model.Snapshot, page, pageCount int) {
 	y := float64(CanvasH - 26)
-	r.text(dc, "обновлено "+snap.Generated.In(r.loc).Format("15:04:05"), CanvasW-30, y, 1, fontRegular, 18, theme.faint)
+	// The time the frame was drawn, not of any data: each block flags its own
+	// staleness.
+	r.text(dc, "кадр "+snap.Generated.In(r.loc).Format("15:04:05"), CanvasW-30, y, 1, fontRegular, 18, theme.faint)
 
 	// Page indicator: the active page is an elongated accent capsule, the rest
 	// are dim dots — instantly readable which page is showing.
@@ -148,38 +216,46 @@ func (r *Renderer) drawFooter(dc *gg.Context, snap model.Snapshot, page, pageCou
 // encodeJPEG encodes the frame at the highest quality that fits the soft
 // reliability budget (targetJPEGBytes). If no quality step reaches the budget
 // it falls back to the smallest encoding that still fits the hard device limit,
-// erroring only when even the lowest quality overflows that.
-func encodeJPEG(dc *gg.Context) ([]byte, error) {
-	img := dc.Image()
-	var buf bytes.Buffer
-	var underMax []byte // smallest encoding seen that fits the hard limit
+// erroring only when even the lowest quality overflows that. Two buffers take
+// turns, so no candidate is copied.
+func encodeJPEG(img image.Image) ([]byte, error) {
+	cur := bytes.NewBuffer(make([]byte, 0, targetJPEGBytes+targetJPEGBytes/4))
+	var best *bytes.Buffer // smallest encoding seen that fits the hard limit
 	for _, q := range []int{92, 88, 82, 75, 68, 60} {
-		buf.Reset()
-		if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: q}); err != nil {
+		cur.Reset()
+		if err := jpeg.Encode(cur, img, &jpeg.Options{Quality: q}); err != nil {
 			return nil, fmt.Errorf("encode jpeg: %w", err)
 		}
-		if buf.Len() <= targetJPEGBytes {
-			return bytes.Clone(buf.Bytes()), nil
+		if cur.Len() <= targetJPEGBytes {
+			return cur.Bytes(), nil
 		}
-		if buf.Len() <= maxJPEGBytes {
-			underMax = bytes.Clone(buf.Bytes())
+		if cur.Len() <= maxJPEGBytes {
+			// Lower quality only shrinks the output: keep this one and encode the
+			// next step into the previous best's buffer.
+			spare := best
+			best = cur
+			if spare == nil {
+				spare = bytes.NewBuffer(make([]byte, 0, cur.Cap()))
+			}
+			cur = spare
 		}
 	}
-	if underMax != nil {
-		return underMax, nil
+	if best != nil {
+		return best.Bytes(), nil
 	}
-	return nil, fmt.Errorf("rendered frame exceeds %d bytes even at low quality (%d)", maxJPEGBytes, buf.Len())
+	return nil, fmt.Errorf("rendered frame exceeds %d bytes even at low quality (%d)", maxJPEGBytes, cur.Len())
 }
 
+// parseHex parses a "#RRGGBB" theme colour. The palette is a set of constants
+// (see TestThemeColoursParse), so an invalid value is a programming error; it
+// draws opaque black rather than stopping the frame.
 func parseHex(s string) color.NRGBA {
 	s = strings.TrimPrefix(s, "#")
-	if len(s) != 6 {
+	v, err := strconv.ParseUint(s, 16, 32)
+	if len(s) != 6 || err != nil {
 		return color.NRGBA{A: 255}
 	}
-	r, _ := strconv.ParseUint(s[0:2], 16, 8)
-	g, _ := strconv.ParseUint(s[2:4], 16, 8)
-	b, _ := strconv.ParseUint(s[4:6], 16, 8)
-	return color.NRGBA{R: uint8(r), G: uint8(g), B: uint8(b), A: 255}
+	return color.NRGBA{R: uint8(v >> 16), G: uint8(v >> 8), B: uint8(v), A: 255}
 }
 
 // mixHex linearly blends a toward b by t (0..1) and returns the result as a

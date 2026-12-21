@@ -14,14 +14,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/semelyanov86/clock/internal/hardening"
 	"github.com/semelyanov86/clock/internal/model"
 )
 
@@ -35,7 +37,21 @@ const (
 
 	anthropicVersion = "2023-06-01"
 	oauthBeta        = "oauth-2025-04-20"
+
+	// maxUtilization bounds an accepted utilization header. The API reports a
+	// fraction of the window (0.34 = 34 %); a value a little above 1 means the
+	// limit is exceeded and is shown as 100 %. Anything larger suggests the
+	// header changed scale or meaning and is rejected rather than misdrawn.
+	maxUtilization = 1.5
+
+	// maxProbeBody caps how much of the (unused) probe response is drained.
+	maxProbeBody = 1 << 20
 )
+
+// ErrUnauthorized reports that the API rejected the OAuth token (HTTP 401). The
+// token is renewed out of process by the official Claude CLI (see deploy/), so
+// the widget keeps its last data, marked stale, until a valid token appears.
+var ErrUnauthorized = errors.New("claude oauth token rejected (http 401)")
 
 // TokenFunc returns the current OAuth access token. It is called on every fetch
 // so a token refreshed (by this service or by Claude Code) is picked up
@@ -100,14 +116,15 @@ func WithOAuthRefresh(tokenURL, clientID string) Option {
 // credentials file at credentialsPath. The path is read on every fetch so a
 // freshly refreshed token is used automatically.
 func New(credentialsPath string, timeout time.Duration, opts ...Option) *Client {
+	// Neither client follows redirects: both requests carry an OAuth token.
 	store := &credStore{
 		path:  credentialsPath,
-		httpc: &http.Client{Timeout: timeout},
+		httpc: &http.Client{Timeout: timeout, CheckRedirect: hardening.NoRedirect},
 	}
 	c := &Client{
 		apiURL: defaultAPIURL,
 		model:  defaultModel,
-		httpc:  &http.Client{Timeout: timeout},
+		httpc:  &http.Client{Timeout: timeout, CheckRedirect: hardening.NoRedirect},
 		store:  store,
 	}
 	c.token = store.accessToken
@@ -118,20 +135,17 @@ func New(credentialsPath string, timeout time.Duration, opts ...Option) *Client 
 }
 
 // Fetch probes the API and returns the 5-hour and weekly usage windows. When
-// the probe is rejected with 401 and refresh is enabled, it refreshes the token
-// once and retries.
+// the probe is rejected with 401 and in-process refresh is enabled, it
+// refreshes the token once and retries; otherwise a 401 is ErrUnauthorized.
 func (c *Client) Fetch(ctx context.Context) (model.ProviderUsage, error) {
-	usage, status, err := c.probe(ctx)
-	if err != nil && status == http.StatusUnauthorized && c.store != nil && c.store.refresh {
-		if rerr := c.store.refreshOn401(ctx); rerr != nil {
-			if c.log != nil {
-				c.log.Warn("claude oauth refresh after 401 failed", "err", rerr)
-			}
-		} else {
-			usage, _, err = c.probe(ctx)
-		}
+	usage, err := c.probe(ctx)
+	if !errors.Is(err, ErrUnauthorized) || c.store == nil || !c.store.refresh {
+		return usage, err
 	}
-	return usage, err
+	if rerr := c.store.refreshOn401(ctx); rerr != nil {
+		return model.ProviderUsage{}, errors.Join(err, fmt.Errorf("refresh after 401: %w", rerr))
+	}
+	return c.probe(ctx)
 }
 
 // ForceRefresh refreshes the OAuth token immediately and reports the old and new
@@ -144,27 +158,42 @@ func (c *Client) ForceRefresh(ctx context.Context) (oldExpiry, newExpiry time.Ti
 	return c.store.forceRefresh(ctx)
 }
 
+// probeRequest is the minimal Claude Code message sent by the probe.
+type probeRequest struct {
+	Model     string         `json:"model"`
+	MaxTokens int            `json:"max_tokens"`
+	System    string         `json:"system"`
+	Messages  []probeMessage `json:"messages"`
+}
+
+type probeMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
 // probe sends one minimal Claude Code message and reads the unified rate-limit
-// headers, returning the HTTP status so callers can react to auth failures.
-func (c *Client) probe(ctx context.Context) (model.ProviderUsage, int, error) {
+// headers. Usage is accepted only from a 200 answer or a 429 (the window is
+// exhausted, which the headers then report); any other status is an error even
+// if it happens to carry rate-limit headers.
+func (c *Client) probe(ctx context.Context) (model.ProviderUsage, error) {
 	token, err := c.token(ctx)
 	if err != nil {
-		return model.ProviderUsage{}, 0, fmt.Errorf("read oauth token: %w", err)
+		return model.ProviderUsage{}, fmt.Errorf("read oauth token: %w", err)
 	}
 
-	body, err := json.Marshal(map[string]any{
-		"model":      c.model,
-		"max_tokens": 1,
-		"system":     systemPrompt,
-		"messages":   []map[string]any{{"role": "user", "content": "ping"}},
+	body, err := json.Marshal(probeRequest{
+		Model:     c.model,
+		MaxTokens: 1,
+		System:    systemPrompt,
+		Messages:  []probeMessage{{Role: "user", Content: "ping"}},
 	})
 	if err != nil {
-		return model.ProviderUsage{}, 0, fmt.Errorf("encode request: %w", err)
+		return model.ProviderUsage{}, fmt.Errorf("encode request: %w", err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.apiURL+"/v1/messages", bytes.NewReader(body))
 	if err != nil {
-		return model.ProviderUsage{}, 0, fmt.Errorf("new request: %w", err)
+		return model.ProviderUsage{}, fmt.Errorf("new request: %w", err)
 	}
 	req.Header.Set("authorization", "Bearer "+token)
 	req.Header.Set("anthropic-version", anthropicVersion)
@@ -173,60 +202,88 @@ func (c *Client) probe(ctx context.Context) (model.ProviderUsage, int, error) {
 
 	resp, err := c.httpc.Do(req)
 	if err != nil {
-		return model.ProviderUsage{}, 0, fmt.Errorf("probe anthropic api: %w", err)
+		return model.ProviderUsage{}, fmt.Errorf("probe anthropic api: %w", hardening.StripURL(err))
 	}
-	defer func() { _ = resp.Body.Close() }()
-	// The body is unused; drain it (bounded) so the connection can be reused.
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	// The body is unused; drain it (bounded) so the connection can be reused. A
+	// failed drain costs only that reuse, so it is traced and not returned.
+	if _, derr := hardening.ReadBody(resp.Body, maxProbeBody); derr != nil && c.log != nil {
+		c.log.Debug("claude probe body not drained", "err", derr)
+	}
 
-	usage, ok := parseUsage(resp.Header)
-	if !ok {
-		return model.ProviderUsage{}, resp.StatusCode, fmt.Errorf("no unified rate-limit headers in response (http %d)", resp.StatusCode)
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusTooManyRequests:
+	case http.StatusUnauthorized:
+		return model.ProviderUsage{}, ErrUnauthorized
+	default:
+		return model.ProviderUsage{}, fmt.Errorf("anthropic api http %d", resp.StatusCode)
+	}
+	usage, err := parseUsage(resp.Header)
+	if err != nil {
+		return model.ProviderUsage{}, fmt.Errorf("http %d: %w", resp.StatusCode, err)
 	}
 	usage.Updated = time.Now()
-	return usage, resp.StatusCode, nil
+	return usage, nil
 }
 
 // parseUsage extracts the unified rate-limit windows from the response headers.
-// It returns ok=false when the 5-hour utilization header is absent (e.g. an
-// auth failure that carries no rate-limit data).
-func parseUsage(h http.Header) (model.ProviderUsage, bool) {
-	u5, ok := parseFloat(h.Get("anthropic-ratelimit-unified-5h-utilization"))
+// The 5-hour window is required; the weekly one is optional (Valid=false when
+// absent). A present but malformed utilization or reset value is an error, so a
+// garbled header is never drawn as a real percentage.
+func parseUsage(h http.Header) (model.ProviderUsage, error) {
+	primary, ok, err := parseWindow(h, "5h", 5*time.Hour)
+	if err != nil {
+		return model.ProviderUsage{}, err
+	}
 	if !ok {
-		return model.ProviderUsage{}, false
+		return model.ProviderUsage{}, errors.New("no unified rate-limit headers in response")
 	}
-	u7, weeklyValid := parseFloat(h.Get("anthropic-ratelimit-unified-7d-utilization"))
-	return model.ProviderUsage{
-		Primary: model.UsageWindow{
-			Utilization: u5,
-			Duration:    5 * time.Hour,
-			ResetAt:     parseUnix(h.Get("anthropic-ratelimit-unified-5h-reset")),
-			Valid:       true,
-		},
-		Secondary: model.UsageWindow{
-			Utilization: u7,
-			Duration:    7 * 24 * time.Hour,
-			ResetAt:     parseUnix(h.Get("anthropic-ratelimit-unified-7d-reset")),
-			Valid:       weeklyValid,
-		},
-	}, true
+	secondary, _, err := parseWindow(h, "7d", 7*24*time.Hour)
+	if err != nil {
+		return model.ProviderUsage{}, err
+	}
+	return model.ProviderUsage{Primary: primary, Secondary: secondary}, nil
 }
 
-func parseFloat(s string) (float64, bool) {
+// parseWindow reads one window's utilization and reset headers. ok is false
+// when the utilization header is absent.
+func parseWindow(h http.Header, name string, d time.Duration) (model.UsageWindow, bool, error) {
+	prefix := "anthropic-ratelimit-unified-" + name
+	raw := strings.TrimSpace(h.Get(prefix + "-utilization"))
+	if raw == "" {
+		return model.UsageWindow{}, false, nil
+	}
+	u, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsNaN(u) || math.IsInf(u, 0) || u < 0 || u > maxUtilization {
+		return model.UsageWindow{}, false, fmt.Errorf("invalid %s utilization %q", name, raw)
+	}
+	reset, err := parseReset(h.Get(prefix + "-reset"))
+	if err != nil {
+		return model.UsageWindow{}, false, fmt.Errorf("invalid %s reset: %w", name, err)
+	}
+	return model.UsageWindow{
+		Utilization: min(u, 1),
+		Duration:    d,
+		ResetAt:     reset,
+		Valid:       true,
+	}, true, nil
+}
+
+// parseReset accepts the reset instant as unix seconds (the observed format) or
+// RFC 3339. An absent header is a zero time (no countdown is drawn).
+func parseReset(s string) (time.Time, error) {
+	s = strings.TrimSpace(s)
 	if s == "" {
-		return 0, false
+		return time.Time{}, nil
 	}
-	f, err := strconv.ParseFloat(s, 64)
+	if sec, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if sec <= 0 {
+			return time.Time{}, fmt.Errorf("non-positive timestamp %d", sec)
+		}
+		return time.Unix(sec, 0), nil
+	}
+	t, err := time.Parse(time.RFC3339, s)
 	if err != nil {
-		return 0, false
+		return time.Time{}, fmt.Errorf("unrecognised timestamp %q", s)
 	}
-	return f, true
-}
-
-func parseUnix(s string) time.Time {
-	sec, err := strconv.ParseInt(s, 10, 64)
-	if err != nil {
-		return time.Time{}
-	}
-	return time.Unix(sec, 0)
+	return t, nil
 }

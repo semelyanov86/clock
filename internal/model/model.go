@@ -3,7 +3,10 @@
 // other package can import it freely.
 package model
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // Direction is the sign of a day-over-day change, used to colour numbers
 // (green for up, red for down, neutral for flat).
@@ -18,12 +21,21 @@ const (
 	Up Direction = 1
 )
 
-// Delta is a change over the trading day: absolute and percentage. Either field
-// may be zero when a source only reports one of them.
+// Delta is a change over the trading day: absolute and percentage. A zero is a
+// reported zero; a field the source did not report is flagged missing instead,
+// so "no change reported" never reads as a confirmed flat day.
 type Delta struct {
 	Abs float64
 	Pct float64
+	// PctMissing and AbsMissing mark a percentage or absolute change the source
+	// did not report. The zero value (both reported) suits every source that
+	// always computes both, such as the portfolio P&L.
+	PctMissing bool
+	AbsMissing bool
 }
+
+// Known reports whether any part of the change was reported.
+func (d Delta) Known() bool { return !d.PctMissing || !d.AbsMissing }
 
 // Direction reports whether the delta is up, down, or flat. Percentage is
 // preferred; the absolute change is the fallback when no percentage is reported.
@@ -35,6 +47,17 @@ func (d Delta) Direction() Direction {
 	const flatPct = 0.005
 
 	switch {
+	case !d.Known():
+		return Flat
+	case d.PctMissing:
+		switch {
+		case d.Abs > 0:
+			return Up
+		case d.Abs < 0:
+			return Down
+		default:
+			return Flat
+		}
 	case d.Pct >= flatPct:
 		return Up
 	case d.Pct <= -flatPct:
@@ -128,9 +151,37 @@ type WeatherDay struct {
 	Code int
 }
 
+// MaxDataAge is how old a block may be before it is hidden: past it the screen
+// shows "нет данных" instead of a day-old figure, even with a stale marker.
+// Quotes of the day are exempt — a quotation does not describe the present.
+const MaxDataAge = 24 * time.Hour
+
+// MaxETFs and MaxFX are how many ETF and FX cards the markets page has room
+// for; configuration with more symbols is rejected rather than cut silently.
+const (
+	MaxETFs = 4
+	MaxFX   = 3
+)
+
+// Freshness records when a block of data was last fetched successfully and
+// whether it should be flagged as out of date. A zero Updated means the block
+// has never been fetched: the renderer shows a placeholder instead of zeros,
+// because a missing balance, price or temperature must never look like a real 0.
+type Freshness struct {
+	// Updated is the time of the last successful fetch (zero = never).
+	Updated time.Time
+	// Stale is set when the last refresh failed or the data is older than the
+	// source's staleness limit; the last known values stay on screen, marked.
+	Stale bool
+}
+
+// Available reports whether the block holds fetched data.
+func (f Freshness) Available() bool { return !f.Updated.IsZero() }
+
 // Weather aggregates current conditions plus the short hourly and daily
 // forecasts shown in the header.
 type Weather struct {
+	Freshness
 	City  string
 	Now   WeatherNow
 	Hours []WeatherHour // next few hours
@@ -139,8 +190,10 @@ type Weather struct {
 
 // Instrument is a tradable quote: an ETF, a commodity, or an FX pair. For FX
 // pairs Symbol is the pair (e.g. "EUR/RUB"), Last is the rate, and Currency is
-// the quote currency symbol.
+// the quote currency symbol. Freshness is tracked per instrument, so one stale
+// symbol in a partial batch is flagged on its own card.
 type Instrument struct {
+	Freshness
 	Symbol   string
 	Name     string
 	Last     float64
@@ -162,12 +215,18 @@ type Position struct {
 	Weight   float64
 }
 
-// Portfolio is the account summary plus its positions.
+// Portfolio is the account summary plus its positions. TotalCurrency is the
+// currency TotalValue is actually expressed in: EUR when the broker's figure
+// could be converted, otherwise the account's own currency — never a label the
+// number was not converted to. TotalDeltaKnown is false when the profit could
+// not be summed in that currency (a holding without an exchange rate).
 type Portfolio struct {
-	TotalValue    float64
-	TotalCurrency string
-	TotalDelta    Delta
-	Positions     []Position
+	Freshness
+	TotalValue      float64
+	TotalCurrency   string
+	TotalDelta      Delta
+	TotalDeltaKnown bool
+	Positions       []Position
 }
 
 // NewsItem is one market-review headline.
@@ -210,6 +269,8 @@ func (u ProviderUsage) Available() bool {
 
 // Snapshot is the immutable view of all data the renderer needs for one frame.
 // The application loop assembles it from the latest values held in the store.
+// Generated is the time the frame was assembled, not the age of the data: each
+// block carries its own Freshness.
 type Snapshot struct {
 	Generated time.Time
 	Weather   Weather
@@ -218,9 +279,32 @@ type Snapshot struct {
 	Brent     Instrument
 	FX        []Instrument
 	News      []NewsItem
+	// NewsStale marks the headlines as left over from an earlier refresh.
+	NewsStale bool
 	Quotes    []Quote
 	Claude    ProviderUsage
 	Codex     ProviderUsage
 	// Antigravity holds the Gemini quota group from the Antigravity CLI.
 	Antigravity ProviderUsage
+}
+
+// CurrencySymbol maps an ISO currency code (Tradernet's RUR included) to the
+// symbol shown on the dashboard; unknown codes are shown as-is.
+func CurrencySymbol(code string) string {
+	switch strings.ToUpper(strings.TrimSpace(code)) {
+	case "EUR":
+		return "€"
+	case "USD":
+		return "$"
+	case "RUB", "RUR":
+		return "₽"
+	case "CNY", "CNH":
+		return "¥"
+	case "GBP":
+		return "£"
+	case "":
+		return ""
+	default:
+		return code
+	}
 }

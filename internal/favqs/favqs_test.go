@@ -55,3 +55,49 @@ func TestFetchQotdFallback(t *testing.T) {
 		t.Fatalf("quotes = %+v", qs)
 	}
 }
+
+// TestFetchRejectsUnusableAnswers pins D20: an empty quote or a failed request is
+// an error so the caller keeps the previous quote.
+func TestFetchRejectsUnusableAnswers(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name   string
+		token  string
+		status int
+		body   string
+	}{
+		{"empty qotd object", "", 200, `{}`},
+		{"blank qotd body", "", 200, `{"quote":{"body":"   ","author":"Z"}}`},
+		{"qotd not json", "", 200, `<html>`},
+		{"qotd http 503", "", 503, `{"quote":{"body":"Q"}}`},
+		{"list without quotes", "tok", 200, `{"quotes":[{"body":""}]}`},
+		{"list not json", "tok", 200, `oops`},
+		{"list unauthorized", "tok", 401, `{}`},
+		{"redirect not followed", "tok", 302, ``},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tt.status == http.StatusFound {
+					http.Redirect(w, r, "http://127.0.0.1:1/elsewhere", http.StatusFound)
+					return
+				}
+				w.WriteHeader(tt.status)
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer srv.Close()
+			if qs, err := New(tt.token, 5*time.Second, WithBaseURL(srv.URL)).Fetch(t.Context()); err == nil {
+				t.Fatalf("want an error, got %+v", qs)
+			}
+		})
+	}
+}
+
+func TestWithHTTPClient(t *testing.T) {
+	t.Parallel()
+	h := &http.Client{}
+	if c := New("", time.Second, WithHTTPClient(h)); c.httpc != h {
+		t.Error("WithHTTPClient not applied")
+	}
+}

@@ -11,7 +11,8 @@
         "DIVOOM_DEVICE_PORT": "9000",
         "DIVOOM_TIMEOUT_MS": "45000",
         "DIVOOM_ALLOWED_HOSTS": "192.168.178.45",
-        "DIVOOM_MAX_UPLOAD_BYTES": "10485760"
+        "DIVOOM_MAX_UPLOAD_BYTES": "10485760",
+        "DIVOOM_ASSET_ROOT": "/data/web/clock/assets/divoom"
       }
     }
   }

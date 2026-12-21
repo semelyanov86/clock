@@ -291,3 +291,114 @@ func writeFakeAgy(t *testing.T, body string) string {
 	}
 	return path
 }
+
+// TestFetchChildEnvironmentIsMinimal pins R10: the service's secrets are not
+// passed to agy, its own GEMINI_/GOOGLE_ settings are.
+func TestFetchChildEnvironmentIsMinimal(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake executable uses /bin/sh")
+	}
+	t.Setenv("FAVQS_API_TOKEN", "marker-secret")
+	t.Setenv("GEMINI_CLI_HOME", "/tmp/gemini-marker")
+	binary := writeFakeAgy(t, `
+if [ -n "${FAVQS_API_TOKEN:-}" ]; then echo "leaked" >&2; exit 3; fi
+if [ "${GEMINI_CLI_HOME:-}" != /tmp/gemini-marker ]; then echo "GEMINI_CLI_HOME missing" >&2; exit 4; fi
+cat <<'EOF'
+`+liveSample+`
+EOF
+`)
+	if _, err := New(binary).Fetch(t.Context()); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+}
+
+// TestFetchToleratesLingeringHelper: a helper process left holding the pipes
+// after agy exited cleanly does not turn a complete answer into an error.
+func TestFetchToleratesLingeringHelper(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake executable uses /bin/sh")
+	}
+	binary := writeFakeAgy(t, `
+sleep 30 &
+cat <<'EOF'
+`+liveSample+`
+EOF
+`)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	started := time.Now()
+	if _, err := New(binary).Fetch(ctx); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > 5*time.Second {
+		t.Errorf("Fetch took %v", elapsed)
+	}
+}
+
+// TestFetchKillsHelpersItLeavesBehind pins the review's D01 finding: agy's
+// helpers are killed before Fetch returns, on success and on cancellation.
+func TestFetchKillsHelpersItLeavesBehind(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake executable uses /bin/sh")
+	}
+	answer := "cat <<'EOF'\n" + liveSample + "\nEOF\n"
+	for name, tail := range map[string]string{"success": answer, "cancelled": "sleep 30\n"} {
+		t.Run(name, func(t *testing.T) {
+			pidFile := filepath.Join(t.TempDir(), "helper.pid")
+			binary := writeFakeAgy(t, "sleep 30 >/dev/null 2>&1 &\necho $! > '"+pidFile+"'\n"+tail)
+			timeout := 20 * time.Second
+			if name == "cancelled" {
+				timeout = 300 * time.Millisecond
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), timeout)
+			defer cancel()
+			_, err := New(binary).Fetch(ctx)
+			if (err == nil) != (name == "success") {
+				t.Fatalf("Fetch err = %v", err)
+			}
+			waitHelperGone(t, pidFile)
+		})
+	}
+}
+
+// waitHelperGone reads the helper's pid and waits until it no longer runs (a
+// zombie awaiting its new parent counts as gone).
+func waitHelperGone(t *testing.T, pidFile string) {
+	t.Helper()
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("pid file: %v", err)
+	}
+	pid := strings.TrimSpace(string(raw))
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		stat, err := os.ReadFile("/proc/" + pid + "/stat")
+		if errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		if err == nil {
+			fields := strings.Fields(string(stat[strings.LastIndexByte(string(stat), ')')+1:]))
+			if len(fields) > 0 && fields[0] == "Z" {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("helper %s still running after Fetch returned", pid)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestFetchRedactsStderr(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake executable uses /bin/sh")
+	}
+	binary := writeFakeAgy(t, `
+echo "login required: refresh_token=ya29-secret-marker" >&2
+exit 1
+`)
+	_, err := New(binary).Fetch(t.Context())
+	if err == nil || strings.Contains(err.Error(), "ya29-secret-marker") || !strings.Contains(err.Error(), "login required") {
+		t.Fatalf("err = %v, want a redacted stderr summary", err)
+	}
+}

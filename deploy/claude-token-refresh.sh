@@ -12,37 +12,81 @@
 # an expired / about-to-expire token, never a healthy one, so we wake at expiry.
 set -uo pipefail
 
-CREDS="${CLAUDE_CREDENTIALS_PATH:-$HOME/.claude/.credentials.json}"
+# The CLI refreshes the profile in CLAUDE_CONFIG_DIR (default ~/.claude), so the
+# expiry is read from that profile's credentials file and nowhere else.
+PROFILE_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+CREDS="${CLAUDE_CREDENTIALS_PATH:-$PROFILE_DIR/.credentials.json}"
 CLAUDE_BIN="${CLAUDE_BIN:-$HOME/.local/bin/claude}"
 PROMPT="${CLAUDE_REFRESH_PROMPT:-ok}"
 GRACE="${CLAUDE_REFRESH_GRACE_SECONDS:-5}" # wake this long after expiry
 MAX_SLEEP="${CLAUDE_REFRESH_MAX_SLEEP:-21600}" # re-check at least every 6h (clock-skew safety)
+READ_RETRY=60    # an unreadable credentials file is re-read, never "refreshed"
 MIN_BACKOFF=900  # 15m
 MAX_BACKOFF=7200 # 2h
 
-read_exp_ms() { jq -r '.claudeAiOauth.expiresAt // 0' "$CREDS" 2>/dev/null || echo 0; }
+# Fail fast (systemd restarts the unit) when a prerequisite is missing, instead
+# of misreading every check as "expired" and invoking claude in a loop.
+if ! command -v jq >/dev/null 2>&1; then
+	echo "jq is not installed; cannot read the token expiry" >&2
+	exit 1
+fi
+if [ ! -x "$CLAUDE_BIN" ]; then
+	echo "claude CLI not executable at $CLAUDE_BIN (set CLAUDE_BIN)" >&2
+	exit 1
+fi
+# Watching one profile while the CLI refreshes another would spend the other
+# account's quota on every backoff round and never see a refresh.
+if [ "$(realpath -m -- "$CREDS")" != "$(realpath -m -- "$PROFILE_DIR/.credentials.json")" ]; then
+	echo "CLAUDE_CREDENTIALS_PATH ($CREDS) is not the credentials file of the profile the CLI uses" \
+		"($PROFILE_DIR/.credentials.json); set CLAUDE_CONFIG_DIR to that profile instead" >&2
+	exit 1
+fi
+# The sleeps below need plain numbers: 0 or a negative cap would spin the loop.
+if ! [[ $MAX_SLEEP =~ ^[0-9]+$ ]] || [ "$MAX_SLEEP" -lt 1 ]; then
+	echo "CLAUDE_REFRESH_MAX_SLEEP must be a positive number of seconds, got '$MAX_SLEEP'" >&2
+	exit 1
+fi
+if ! [[ $GRACE =~ ^[0-9]+$ ]]; then
+	echo "CLAUDE_REFRESH_GRACE_SECONDS must be a non-negative number of seconds, got '$GRACE'" >&2
+	exit 1
+fi
+
+# read_exp_ms prints the token's expiresAt (ms since the epoch). It fails when
+# the file cannot be read or parsed, or carries no positive numeric expiry, so
+# a read problem is never mistaken for a confirmed expiry.
+read_exp_ms() {
+	local v
+	v=$(jq -er '.claudeAiOauth.expiresAt' "$CREDS" 2>/dev/null) || return 1
+	[[ $v =~ ^[0-9]+$ ]] && [ "$v" -gt 0 ] || return 1
+	echo "$v"
+}
 
 fails=0
 while true; do
-	exp_ms=$(read_exp_ms)
+	if ! exp_ms=$(read_exp_ms); then
+		echo "cannot read a valid expiresAt from $CREDS; re-checking in ${READ_RETRY}s" >&2
+		sleep "$READ_RETRY"
+		continue
+	fi
 	exp=$(( exp_ms / 1000 ))
 	now=$(date +%s)
 	wait=$(( exp - now + GRACE ))
 
 	# Token still valid: sleep until just past its expiry (capped, so an external
 	# refresh or a clock change is picked up within MAX_SLEEP).
-	if [ "$exp_ms" -gt 0 ] && [ "$wait" -gt 0 ]; then
+	if [ "$wait" -gt 0 ]; then
 		[ "$wait" -gt "$MAX_SLEEP" ] && wait="$MAX_SLEEP"
 		echo "token valid for $(( (exp - now) / 60 ))m; sleeping ${wait}s"
 		sleep "$wait"
 		continue
 	fi
 
-	# Expired (or expiry unknown): let claude refresh it.
+	# Confirmed expired: let claude refresh it. -k kills a CLI that ignores the
+	# TERM sent at the 90s mark.
 	echo "token expired; invoking claude to refresh"
-	timeout 90 "$CLAUDE_BIN" -p "$PROMPT" >/dev/null 2>&1
+	timeout -k 10 90 "$CLAUDE_BIN" -p "$PROMPT" >/dev/null 2>&1
 	rc=$?
-	new_ms=$(read_exp_ms)
+	new_ms=$(read_exp_ms) || new_ms=0
 	if [ "$new_ms" -gt "$exp_ms" ]; then
 		fails=0
 		echo "refreshed: expiresAt -> $(date -d "@$(( new_ms / 1000 ))" '+%F %T %Z') (claude rc=$rc)"

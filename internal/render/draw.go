@@ -130,7 +130,8 @@ func formatWind(kmh float64) string {
 }
 
 // humanizeUntil renders a short Russian "resets in …" string for a future
-// instant relative to now. It returns "" when reset is unknown (zero).
+// instant relative to now. It returns "" when reset is unknown (zero). Partial
+// minutes round up, so exactly 5 minutes reads "5м" and 4m01s also "5м".
 func humanizeUntil(now, reset time.Time) string {
 	if reset.IsZero() {
 		return ""
@@ -139,19 +140,16 @@ func humanizeUntil(now, reset time.Time) string {
 	if d <= 0 {
 		return "сброс скоро"
 	}
-	switch {
-	case d >= 24*time.Hour:
+	if d >= 24*time.Hour {
 		days := int(d / (24 * time.Hour))
 		hrs := int((d % (24 * time.Hour)) / time.Hour)
 		return fmt.Sprintf("сброс через %dд %dч", days, hrs)
-	case d >= time.Hour:
-		hrs := int(d / time.Hour)
-		mins := int((d % time.Hour) / time.Minute)
-		return fmt.Sprintf("сброс через %dч %02dм", hrs, mins)
-	default:
-		mins := int(d/time.Minute) + 1
-		return fmt.Sprintf("сброс через %dм", mins)
 	}
+	mins := int((d + time.Minute - 1) / time.Minute)
+	if mins >= 60 {
+		return fmt.Sprintf("сброс через %dч %02dм", mins/60, mins%60)
+	}
+	return fmt.Sprintf("сброс через %dм", mins)
 }
 
 // text draws s anchored horizontally by ax (0=left, 0.5=center, 1=right) and
@@ -179,20 +177,50 @@ func (r *Renderer) fitSize(dc *gg.Context, s string, kind fontKind, size, min, m
 	return size
 }
 
-// fit truncates s with an ellipsis so it fits within maxW.
+// maxFitRunes caps the text fit and drawParagraph look at. The widest slot is
+// 760px and the smallest font 14px, so no visible line holds more; the cap
+// keeps an oversized external field (a name, a headline) from costing time.
+const maxFitRunes = 256
+
+// clipRunes returns at most n runes of s.
+func clipRunes(s string, n int) string {
+	i := 0
+	for pos := range s {
+		if i == n {
+			return s[:pos]
+		}
+		i++
+	}
+	return s
+}
+
+// fit truncates s with an ellipsis so it fits within maxW. It binary-searches
+// the longest rune prefix that fits, so its cost grows with log(len(s)).
 func (r *Renderer) fit(dc *gg.Context, s string, kind fontKind, size, maxW float64) string {
-	if r.measure(dc, s, kind, size) <= maxW {
+	const ell = "…"
+	clipped := clipRunes(s, maxFitRunes)
+	if clipped == s && r.measure(dc, s, kind, size) <= maxW {
 		return s
 	}
-	const ell = "…"
-	for len(s) > 0 {
-		_, sz := utf8.DecodeLastRuneInString(s)
-		s = strings.TrimRight(s[:len(s)-sz], " ")
-		if r.measure(dc, s+ell, kind, size) <= maxW {
-			return s + ell
+	cuts := make([]int, 0, utf8.RuneCountInString(clipped)) // byte offsets of rune ends
+	for pos, ch := range clipped {
+		cuts = append(cuts, pos+utf8.RuneLen(ch))
+	}
+	candidate := func(i int) string { return strings.TrimRight(clipped[:cuts[i]], " ") + ell }
+	best := ""
+	lo, hi := 0, len(cuts)-1
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		if c := candidate(mid); r.measure(dc, c, kind, size) <= maxW {
+			best, lo = c, mid+1
+		} else {
+			hi = mid - 1
 		}
 	}
-	return ell
+	if best == "" || best == ell {
+		return ell
+	}
+	return best
 }
 
 // humanNumber formats v with space-grouped thousands and the given decimals.
@@ -251,8 +279,12 @@ func formatPct(d model.Delta) string {
 	return sign + num + "%"
 }
 
-// formatSignedAbs renders an absolute change with an explicit sign and symbol.
+// formatSignedAbs renders an absolute change with an explicit sign and symbol,
+// or a dash when the source did not report one.
 func formatSignedAbs(d model.Delta, currency string, decimals int) string {
+	if d.AbsMissing {
+		return "—"
+	}
 	sign := "+"
 	v := d.Abs
 	if v < 0 {
@@ -260,6 +292,19 @@ func formatSignedAbs(d model.Delta, currency string, decimals int) string {
 		v = -v
 	}
 	return sign + formatMoney(v, currency, decimals)
+}
+
+// deltaChip labels a change: arrow and percentage; the absolute change when
+// only that was reported; a dash when nothing was — never a made-up 0.00%.
+func deltaChip(d model.Delta, currency string) string {
+	switch {
+	case !d.Known():
+		return "• —"
+	case d.PctMissing:
+		return deltaArrow(d) + " " + formatSignedAbs(d, currency, 2)
+	default:
+		return deltaArrow(d) + " " + formatPct(d)
+	}
 }
 
 func deltaColor(d model.Delta) string {

@@ -6,15 +6,20 @@ package favqs
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"math/rand/v2"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/semelyanov86/clock/internal/hardening"
 	"github.com/semelyanov86/clock/internal/model"
 )
+
+// maxResponseBytes caps one favqs response.
+const maxResponseBytes = 4 << 20
 
 const defaultBaseURL = "https://favqs.com/api"
 
@@ -40,7 +45,7 @@ func New(token string, timeout time.Duration, opts ...Option) *Client {
 	c := &Client{
 		token:   token,
 		baseURL: defaultBaseURL,
-		httpc:   &http.Client{Timeout: timeout},
+		httpc:   &http.Client{Timeout: timeout, CheckRedirect: hardening.NoRedirect},
 	}
 	for _, o := range opts {
 		o(c)
@@ -84,13 +89,14 @@ func (c *Client) list(ctx context.Context) ([]model.Quote, error) {
 	}
 	out := make([]model.Quote, 0, len(r.Quotes))
 	for _, q := range r.Quotes {
-		if q.Body == "" {
+		text := strings.TrimSpace(q.Body)
+		if text == "" {
 			continue
 		}
-		out = append(out, model.Quote{Text: q.Body, Author: q.Author})
+		out = append(out, model.Quote{Text: text, Author: strings.TrimSpace(q.Author)})
 	}
 	if len(out) == 0 {
-		return nil, fmt.Errorf("favqs returned no quotes")
+		return nil, errors.New("favqs returned no quotes")
 	}
 	return out, nil
 }
@@ -113,19 +119,23 @@ func (c *Client) qotd(ctx context.Context) (model.Quote, error) {
 	if err := json.Unmarshal(body, &r); err != nil {
 		return model.Quote{}, fmt.Errorf("decode qotd: %w", err)
 	}
-	return model.Quote{Text: r.Quote.Body, Author: r.Quote.Author}, nil
+	text := strings.TrimSpace(r.Quote.Body)
+	if text == "" {
+		// An empty quote of the day would blank the quote block; keep the
+		// previous one instead.
+		return model.Quote{}, errors.New("favqs qotd returned an empty quote")
+	}
+	return model.Quote{Text: text, Author: strings.TrimSpace(r.Quote.Author)}, nil
 }
 
 func (c *Client) do(req *http.Request, what string) ([]byte, error) {
 	resp, err := c.httpc.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", what, err)
+		return nil, fmt.Errorf("%s: %w", what, hardening.StripURL(err))
 	}
-	defer func() { _ = resp.Body.Close() }()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	body, err := hardening.ReadBody(resp.Body, maxResponseBytes)
 	if err != nil {
-		return nil, fmt.Errorf("%s: read response: %w", what, err)
+		return nil, fmt.Errorf("%s: %w", what, err)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("%s: http %d", what, resp.StatusCode)

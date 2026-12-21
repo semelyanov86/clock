@@ -1,11 +1,13 @@
 name: CI
 
-# Quality gate for pull requests and feature branches. Pushes to main are
-# handled by deploy.yml (which re-runs the same checks before deploying).
+# Quality gate. Runs on pull requests and feature branches, and is called by
+# deploy.yml as the required first job of every deploy, so production never
+# ships a build that skipped a check listed here.
 on:
   pull_request:
   push:
     branches-ignore: [main]
+  workflow_call:
 
 permissions:
   contents: read
@@ -13,29 +15,56 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # The go.mod minimum (compatibility) and the latest release (std-library
+        # security fixes; the deploy build uses it).
+        go: [go.mod, stable]
+    env:
+      # Never reach the real Codex/Antigravity CLIs from CI.
+      CODEX_USAGE_LIVE: "0"
+      ANTIGRAVITY_USAGE_LIVE: "0"
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-go@v5
         with:
-          # `stable` (latest Go) carries the std-library security fixes; building
-          # with a newer toolchain than the go.mod directive is fine.
-          go-version: stable
+          go-version: ${{ matrix.go == 'stable' && 'stable' || '' }}
+          go-version-file: ${{ matrix.go == 'go.mod' && 'go.mod' || '' }}
           cache: true
+
+      - name: Formatting
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
 
       - name: Vet
         run: go vet ./...
 
-      - name: Test (race detector, shuffled order)
-        run: go test -race -shuffle=on ./...
+      - name: Modules are tidy and verified
+        run: |
+          go mod tidy -diff
+          go mod verify
 
-      - name: go.mod tidy check
-        run: go mod tidy && git diff --exit-code
+      - name: Test (race detector, shuffled order) with coverage
+        run: go test -count=1 -race -shuffle=on -coverprofile=coverage.out ./...
+
+      - name: Coverage summary
+        run: go tool cover -func=coverage.out | tail -1
 
       - name: Lint
+        if: matrix.go == 'stable'
         uses: golangci/golangci-lint-action@v7
         with:
           version: v2.15.0
 
       - name: Vulnerability scan
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+        if: matrix.go == 'stable'
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+
+      - name: Static linux/amd64 build
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /dev/null ./cmd/clock
+
+      - name: Deploy scripts
+        if: matrix.go == 'go.mod'
+        run: |
+          for f in deploy/*.sh; do bash -n "$f"; done
+          sh deploy/test-remote-swap.sh

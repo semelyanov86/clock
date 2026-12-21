@@ -3,7 +3,9 @@ package freedom
 import (
 	"encoding/json"
 	"math"
+	"strconv"
 	"testing"
+	"time"
 )
 
 func TestParseAuth(t *testing.T) {
@@ -141,7 +143,10 @@ func TestExtractNews(t *testing.T) {
 	t.Parallel()
 
 	raw := `{"reviews":[{"title":"Hello","date":1700000000},{"header":"World"},{"foo":"bar"}]}`
-	news := extractNews(json.RawMessage(raw), 9)
+	news, err := extractNews(json.RawMessage(raw), 9)
+	if err != nil {
+		t.Fatalf("extractNews: %v", err)
+	}
 	if len(news) != 2 {
 		t.Fatalf("news = %d, want 2", len(news))
 	}
@@ -208,13 +213,62 @@ func TestParseQuote(t *testing.T) {
 			name: "no price is not ok", symbol: "EMPTY",
 			raw: `{"c":"EMPTY"}`, wantOK: false,
 		},
+		{
+			// A reported 0 % is a real flat day: the stale ClosePrice must not
+			// replace it (EUR/RUR would otherwise show a fake +22 %).
+			name: "reported zero pcp is kept", symbol: "EUR/RUR",
+			raw:    `{"c":"EUR/RUR","ltp":97.7,"ClosePrice":80.1,"chg":17.6,"pcp":0,"x_curr":"RUR"}`,
+			wantOK: true, wantLast: 97.7, wantCurr: "₽", wantName: "EUR/RUR", wantAbs: 0, wantPct: 0,
+		},
+		{
+			name: "pcp as string zero is kept", symbol: "XEON.EU",
+			raw:    `{"ltp":"149.9","ClosePrice":"140","pcp":"0","x_curr":"EUR"}`,
+			wantOK: true, wantLast: 149.9, wantCurr: "€", wantName: "XEON.EU", wantAbs: 0, wantPct: 0,
+		},
+		{
+			// A cosmetic field of the wrong type must not zero the price decoded
+			// alongside it (json.Unmarshal used to stop on the type error).
+			name: "wrong-typed name keeps the price", symbol: "XEON.EU",
+			raw:    `{"name":{"ru":"x"},"short_name":12,"ltp":149.92,"pcp":0.05,"x_curr":"EUR"}`,
+			wantOK: true, wantLast: 149.92, wantCurr: "€", wantName: "XEON.EU", wantAbs: 0.0749, wantPct: 0.05,
+		},
+		{
+			name: "wrapped in result", symbol: "IBCI.EU",
+			raw:    `{"result":{"ltp":12.5,"pcp":-1,"base_currency":"EUR"}}`,
+			wantOK: true, wantLast: 12.5, wantCurr: "€", wantName: "IBCI.EU", wantAbs: -0.1263, wantPct: -1,
+		},
+		{
+			name: "NaN price string rejected", symbol: "BAD",
+			raw: `{"ltp":"NaN"}`, wantOK: false,
+		},
+		{
+			name: "negative price rejected", symbol: "BAD",
+			raw: `{"ltp":-5}`, wantOK: false,
+		},
+		{
+			name: "out of range number rejected", symbol: "BAD",
+			raw: `{"ltp":1e999}`, wantOK: false,
+		},
+		{
+			name: "api error envelope", symbol: "BAD",
+			raw: `{"error":"Unknown ticker","code":12}`, wantOK: false,
+		},
+		{
+			name: "not json", symbol: "BAD",
+			raw: `<html>`, wantOK: false,
+		},
+		{
+			name: "infinite pcp ignored, close used", symbol: "X",
+			raw:    `{"ltp":110,"pcp":"Infinity","ClosePrice":100}`,
+			wantOK: true, wantLast: 110, wantName: "X", wantAbs: 10, wantPct: 10,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			inst, ok := parseQuote(tt.symbol, json.RawMessage(tt.raw))
-			if ok != tt.wantOK {
-				t.Fatalf("ok = %v, want %v", ok, tt.wantOK)
+			inst, err := parseQuote(tt.symbol, json.RawMessage(tt.raw))
+			if ok := err == nil; ok != tt.wantOK {
+				t.Fatalf("err = %v, want ok %v", err, tt.wantOK)
 			}
 			if !tt.wantOK {
 				return
@@ -229,5 +283,222 @@ func TestParseQuote(t *testing.T) {
 				t.Errorf("delta pct = %v, want %v", inst.Delta.Pct, tt.wantPct)
 			}
 		})
+	}
+}
+
+func TestFlexFloat(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		in       string
+		want     float64
+		set, bad bool
+	}{
+		{in: `12.5`, want: 12.5, set: true},
+		{in: `"12.5"`, want: 12.5, set: true},
+		{in: `" 7 "`, want: 7, set: true},
+		{in: `0`, want: 0, set: true},
+		{in: `"0"`, want: 0, set: true},
+		{in: `null`},
+		{in: `""`},
+		{in: `"  "`},
+		{in: `"abc"`, set: true, bad: true},
+		{in: `"NaN"`, set: true, bad: true},
+		{in: `"-Inf"`, set: true, bad: true},
+		{in: `1e999`, set: true, bad: true},
+		{in: `{}`, set: true, bad: true},
+		{in: `[1]`, set: true, bad: true},
+		{in: `true`, set: true, bad: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.in, func(t *testing.T) {
+			t.Parallel()
+			var v struct {
+				F flexFloat `json:"f"`
+			}
+			if err := json.Unmarshal([]byte(`{"f":`+tt.in+`}`), &v); err != nil {
+				t.Fatalf("Unmarshal: %v", err)
+			}
+			if v.F.Set != tt.set || v.F.Bad != tt.bad || (tt.set && !tt.bad && v.F.V != tt.want) {
+				t.Errorf("flexFloat(%s) = %+v, want V=%v Set=%v Bad=%v", tt.in, v.F, tt.want, tt.set, tt.bad)
+			}
+		})
+	}
+	var missing struct {
+		F flexFloat `json:"f"`
+	}
+	if err := json.Unmarshal([]byte(`{}`), &missing); err != nil || missing.F.Set {
+		t.Errorf("missing field = %+v, %v; want unset", missing.F, err)
+	}
+}
+
+// TestParseUserPositionsCurrencyHonesty pins D10: a total is labelled with the
+// currency it is actually in, and the P&L is reported unknown rather than mixed.
+func TestParseUserPositionsCurrencyHonesty(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name          string
+		raw           string
+		wantCurrency  string
+		wantTotal     float64
+		wantDeltaOK   bool
+		wantWeightsOK bool
+	}{
+		{
+			name: "no EUR rate keeps USD",
+			raw: `{"net_assets":{"currency":"USD","net_assets":8000},
+				"money_detailed":{"USD":{"rate":73}},
+				"pos":[{"i":"VUAA.EU","q":9,"market_value":1303.2,"open_bal":1249.62,"profit_close":53.58,"curr":"USD"}]}`,
+			wantCurrency: "$", wantTotal: 8000, wantDeltaOK: true, wantWeightsOK: true,
+		},
+		{
+			name: "EUR position without rate: total in USD, delta unknown",
+			raw: `{"net_assets":{"currency":"USD","net_assets":8000},
+				"money_detailed":{"USD":{"rate":73}},
+				"pos":[{"i":"VUAA.EU","q":9,"market_value":1303.2,"open_bal":1249.62,"profit_close":53.58,"curr":"USD"},
+				       {"i":"XEON.EU","q":3,"market_value":450,"open_bal":440,"profit_close":10,"curr":"EUR"}]}`,
+			wantCurrency: "$", wantTotal: 8000, wantDeltaOK: false, wantWeightsOK: false,
+		},
+		{
+			name: "RUR account converts through RUB",
+			raw: `{"net_assets":{"currency":"RUR","net_assets":97000},
+				"money_detailed":{"EUR":{"rate":97}},
+				"pos":[{"i":"SBER","q":10,"market_value":3000,"open_bal":2500,"profit_close":500,"curr":"RUR"}]}`,
+			wantCurrency: "€", wantTotal: 1000, wantDeltaOK: true, wantWeightsOK: true,
+		},
+		{
+			name: "zero and negative rates are ignored",
+			raw: `{"net_assets":{"currency":"USD","net_assets":100},
+				"money_detailed":{"USD":{"rate":0},"EUR":{"rate":-85}},
+				"pos":[]}`,
+			wantCurrency: "$", wantTotal: 100, wantDeltaOK: true, wantWeightsOK: true,
+		},
+		{
+			name: "explicit zero net assets is a real zero",
+			raw: `{"net_assets":{"currency":"EUR","net_assets":0},"totals":{"currency":"EUR","total_trade_positions":500},
+				"money_detailed":{"EUR":{"rate":90}},"pos":[]}`,
+			wantCurrency: "€", wantTotal: 0, wantDeltaOK: true, wantWeightsOK: true,
+		},
+		{
+			name:         "totals used when net_assets block is absent",
+			raw:          `{"totals":{"currency":"EUR","total_trade_positions":500},"money_detailed":{"EUR":{"rate":90}},"pos":[]}`,
+			wantCurrency: "€", wantTotal: 500, wantDeltaOK: true, wantWeightsOK: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			p, err := parseUserPositions(json.RawMessage(tt.raw))
+			if err != nil {
+				t.Fatalf("parseUserPositions: %v", err)
+			}
+			if p.TotalCurrency != tt.wantCurrency || math.Abs(p.TotalValue-tt.wantTotal) > 0.01 {
+				t.Errorf("total = %v %q, want %v %q", p.TotalValue, p.TotalCurrency, tt.wantTotal, tt.wantCurrency)
+			}
+			if p.TotalDeltaKnown != tt.wantDeltaOK {
+				t.Errorf("TotalDeltaKnown = %v, want %v", p.TotalDeltaKnown, tt.wantDeltaOK)
+			}
+			for _, pos := range p.Positions {
+				if (pos.Weight > 0) != tt.wantWeightsOK {
+					t.Errorf("%s weight = %v, wantWeightsOK %v", pos.Symbol, pos.Weight, tt.wantWeightsOK)
+				}
+			}
+		})
+	}
+}
+
+// TestParseUserPositionsRejectsMissingData pins D11: a missing or malformed
+// figure is an error, never a zero balance.
+func TestParseUserPositionsRejectsMissingData(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name, raw string
+	}{
+		{"empty object", `{}`},
+		{"empty arrays only", `{"pos":[],"acc":[]}`},
+		{"not json", `<html>`},
+		{"malformed net assets", `{"net_assets":{"currency":"USD","net_assets":"n/a"},"pos":[]}`},
+		{"net assets without currency", `{"net_assets":{"net_assets":10},"pos":[]}`},
+		{"position without profit", `{"net_assets":{"currency":"EUR","net_assets":10},"pos":[{"i":"A","q":1,"market_value":5,"open_bal":4,"curr":"EUR"}]}`},
+		{"position without cost basis", `{"net_assets":{"currency":"EUR","net_assets":10},"pos":[{"i":"A","q":1,"market_value":5,"profit_close":1,"curr":"EUR"}]}`},
+		{"position without value", `{"net_assets":{"currency":"EUR","net_assets":10},"pos":[{"i":"A","q":1,"open_bal":4,"profit_close":1,"curr":"EUR"}]}`},
+		{"position without currency", `{"net_assets":{"currency":"EUR","net_assets":10},"pos":[{"i":"A","q":1,"market_value":5,"open_bal":4,"profit_close":1}]}`},
+		{"position without ticker", `{"net_assets":{"currency":"EUR","net_assets":10},"pos":[{"q":1,"market_value":5,"open_bal":4,"profit_close":1,"curr":"EUR"}]}`},
+		{"NaN quantity", `{"net_assets":{"currency":"EUR","net_assets":10},"pos":[{"i":"A","q":"NaN","market_value":5,"open_bal":4,"profit_close":1,"curr":"EUR"}]}`},
+		{"hand-sum without rate", `{"pos":[{"i":"A","q":1,"market_value":5,"open_bal":4,"profit_close":1,"curr":"USD"}]}`},
+		{"hand-sum with bad cash", `{"money_detailed":{"EUR":{"rate":90}},"acc":[{"curr":"EUR","s":"x"}]}`},
+		{"error envelope", `{"errMsg":"Bad json","code":2}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if p, err := parseUserPositions(json.RawMessage(tt.raw)); err == nil {
+				t.Fatalf("want an error, got %+v", p)
+			}
+		})
+	}
+}
+
+func TestExtractNewsShapes(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		raw     string
+		want    int
+		wantErr bool
+	}{
+		{name: "nested list", raw: `{"data":{"items":[{"title":"A"},{"title":"B"}]}}`, want: 2},
+		{name: "empty list is valid", raw: `{"reviews":[]}`, want: 0},
+		{name: "limit applied", raw: `{"list":[{"title":"1"},{"title":"2"},{"title":"3"}]}`, want: 2},
+		{name: "unknown shape", raw: `{"something":{"else":1}}`, wantErr: true},
+		{name: "items without titles", raw: `{"reviews":[{"foo":1},{"bar":2}]}`, wantErr: true},
+		{name: "error envelope", raw: `{"error":"denied","code":5}`, wantErr: true},
+		{name: "not json", raw: `oops`, wantErr: true},
+		{name: "null list", raw: `{"reviews":null}`, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := extractNews(json.RawMessage(tt.raw), 2)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
+			}
+			if !tt.wantErr && len(got) != tt.want {
+				t.Errorf("got %d items, want %d", len(got), tt.want)
+			}
+		})
+	}
+}
+
+func TestParseFlexibleTime(t *testing.T) {
+	t.Parallel()
+	want := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name string
+		in   []json.RawMessage
+		want time.Time
+	}{
+		{"unix number", []json.RawMessage{json.RawMessage(strconv.FormatInt(want.Unix(), 10))}, want},
+		{"unix string", []json.RawMessage{json.RawMessage(`"` + strconv.FormatInt(want.Unix(), 10) + `"`)}, want},
+		{"rfc3339", []json.RawMessage{json.RawMessage(`"2026-12-01T10:00:00Z"`)}, want},
+		{"sql", []json.RawMessage{json.RawMessage(`"2026-12-01 10:00:00"`)}, want},
+		{"fallback to second", []json.RawMessage{json.RawMessage(`null`), json.RawMessage(`"2026-12-01"`)}, time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)},
+		{"garbage", []json.RawMessage{json.RawMessage(`"soon"`)}, time.Time{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := parseFlexibleTime(tt.in...); !got.Equal(tt.want) {
+				t.Errorf("parseFlexibleTime = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestCurrencySymbol(t *testing.T) {
+	t.Parallel()
+	for in, want := range map[string]string{"EUR": "€", "usd": "$", "RUR": "₽", "RUB": "₽", "CNY": "¥", "GBP": "£", "": "", "CHF": "CHF"} {
+		if got := currencySymbol(in); got != want {
+			t.Errorf("currencySymbol(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

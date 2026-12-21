@@ -3,6 +3,7 @@ package render
 import (
 	"embed"
 	"fmt"
+	"math"
 	"sync"
 
 	"golang.org/x/image/font"
@@ -24,10 +25,26 @@ const (
 // fontSet parses the embedded fonts once and caches sized faces. The embedded
 // fonts travel inside the binary, so no system fonts are required at runtime.
 type fontSet struct {
-	parsed map[fontKind]*opentype.Font
+	parsed   map[fontKind]*opentype.Font
+	fallback font.Face // regular 24px, used if a size cannot be built
 
 	mu    sync.Mutex
-	cache map[string]font.Face
+	cache map[faceKey]font.Face
+}
+
+// faceKey identifies one cached face; a struct key avoids formatting a string
+// on every text call.
+type faceKey struct {
+	kind fontKind
+	size float64
+}
+
+func newFace(f *opentype.Font, size float64) (font.Face, error) {
+	face, err := opentype.NewFace(f, &opentype.FaceOptions{Size: size, DPI: 72, Hinting: font.HintingFull})
+	if err != nil {
+		return nil, fmt.Errorf("build %.1fpx face: %w", size, err)
+	}
+	return face, nil
 }
 
 func loadFonts() (*fontSet, error) {
@@ -48,27 +65,28 @@ func loadFonts() (*fontSet, error) {
 		}
 		parsed[kind] = f
 	}
-	return &fontSet{parsed: parsed, cache: make(map[string]font.Face)}, nil
+	fallback, err := newFace(parsed[fontRegular], 24)
+	if err != nil {
+		return nil, err
+	}
+	return &fontSet{parsed: parsed, fallback: fallback, cache: make(map[faceKey]font.Face)}, nil
 }
 
 // face returns a cached face for the given kind and pixel size (DPI 72 makes
 // the point size equal to the pixel height).
 func (fs *fontSet) face(kind fontKind, size float64) font.Face {
-	key := fmt.Sprintf("%d:%.1f", kind, size)
+	key := faceKey{kind: kind, size: math.Round(size*10) / 10}
 
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	if f, ok := fs.cache[key]; ok {
 		return f
 	}
-	f, err := opentype.NewFace(fs.parsed[kind], &opentype.FaceOptions{
-		Size:    size,
-		DPI:     72,
-		Hinting: font.HintingFull,
-	})
+	f, err := newFace(fs.parsed[kind], key.size)
 	if err != nil {
-		// Fall back to the regular face at a safe size; should not happen.
-		f, _ = opentype.NewFace(fs.parsed[fontRegular], &opentype.FaceOptions{Size: 24, DPI: 72, Hinting: font.HintingFull})
+		// Only a non-positive or absurd size fails; the layout never asks for
+		// one, and a readable fallback beats a blank frame.
+		f = fs.fallback
 	}
 	fs.cache[key] = f
 	return f
