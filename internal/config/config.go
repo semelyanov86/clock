@@ -98,10 +98,15 @@ type Device struct {
 // request to the Tradernet API v3 is signed with the key pair; there is no
 // login, password or session.
 type Freedom struct {
-	APIURL      string // API v3 gateway; the command name is appended to it
-	PublicKey   string
-	PrivateKey  string
-	ETFSymbols  []string
+	APIURL     string // API v3 gateway; the command name is appended to it
+	PublicKey  string
+	PrivateKey string
+	ETFSymbols []string
+	// IndexSymbols are the stock indices charted on the markets page.
+	IndexSymbols []string
+	// BrentSymbol is the oil quote: "BR" follows the front-month MOEX Brent
+	// future (dollars per barrel, rolled automatically); any other value is a
+	// fixed ticker, such as the BRNT.EU tracker.
 	BrentSymbol string
 	FXSymbols   []string
 	LogBodies   bool // when true, debug-log redacted response bodies for E2E
@@ -160,12 +165,15 @@ type Antigravity struct {
 
 // Intervals controls refresh cadence and frame rotation.
 type Intervals struct {
-	Frame       time.Duration
-	Weather     time.Duration
-	Markets     time.Duration
-	Portfolio   time.Duration
-	News        time.Duration
-	Quote       time.Duration
+	Frame     time.Duration
+	Weather   time.Duration
+	Markets   time.Duration
+	Portfolio time.Duration
+	News      time.Duration
+	Quote     time.Duration
+	// History refreshes the daily closes behind the markets-page charts; the
+	// newest point follows every quote round in between.
+	History     time.Duration
 	Claude      time.Duration
 	Codex       time.Duration
 	Antigravity time.Duration
@@ -235,13 +243,14 @@ func LoadFrom(lookup LookupFunc) (Config, error) {
 			ClockFont:  geti("DIVOOM_CLOCK_FONT", 24),
 		},
 		Freedom: Freedom{
-			APIURL:      e.str("FREEDOM_API_URL", "https://tradernet.com/api"),
-			PublicKey:   e.str("TRADENET_PUBLIC_KEY", ""),
-			PrivateKey:  e.str("TRADENET_PRIVATE_KEY", ""),
-			ETFSymbols:  e.list("FREEDOM_ETF_SYMBOLS", "XEON.EU,IQQ0.EU,IBCI.EU,4GLD.EU"),
-			BrentSymbol: e.str("FREEDOM_BRENT_SYMBOL", "BRNT.EU"),
-			FXSymbols:   e.list("FREEDOM_FX_SYMBOLS", "EUR/RUR,USD/RUR,CNY/RUR"),
-			LogBodies:   getb("FREEDOM_LOG_BODIES", false),
+			APIURL:       e.str("FREEDOM_API_URL", "https://tradernet.com/api"),
+			PublicKey:    e.str("TRADENET_PUBLIC_KEY", ""),
+			PrivateKey:   e.str("TRADENET_PRIVATE_KEY", ""),
+			ETFSymbols:   e.list("FREEDOM_ETF_SYMBOLS", "XEON.EU,IQQ0.EU,IBCI.EU,4GLD.EU"),
+			IndexSymbols: e.list("FREEDOM_INDEX_SYMBOLS", "SP500.IDX,DAX.IDX"),
+			BrentSymbol:  e.str("FREEDOM_BRENT_SYMBOL", "BR"),
+			FXSymbols:    e.list("FREEDOM_FX_SYMBOLS", "EUR/RUR,USD/RUR,CNY/RUR"),
+			LogBodies:    getb("FREEDOM_LOG_BODIES", false),
 		},
 		Favqs: Favqs{Token: e.str("FAVQS_API_TOKEN", "")},
 		Weather: Weather{
@@ -279,6 +288,7 @@ func LoadFrom(lookup LookupFunc) (Config, error) {
 			Portfolio:   getd("PORTFOLIO_INTERVAL", 90*time.Second),
 			News:        getd("NEWS_INTERVAL", 5*time.Minute),
 			Quote:       getd("QUOTE_INTERVAL", 30*time.Minute),
+			History:     getd("HISTORY_INTERVAL", 30*time.Minute),
 			Claude:      getd("CLAUDE_USAGE_INTERVAL", 5*time.Minute),
 			Codex:       getd("CODEX_USAGE_INTERVAL", 5*time.Minute),
 			Antigravity: getd("ANTIGRAVITY_USAGE_INTERVAL", 5*time.Minute),
@@ -336,6 +346,8 @@ func (c Config) validate() []error {
 		"CLOCK_STATE_DIR must be an absolute path")
 	add(len(c.Freedom.ETFSymbols) <= model.MaxETFs,
 		fmt.Sprintf("FREEDOM_ETF_SYMBOLS lists %d symbols, the page shows at most %d", len(c.Freedom.ETFSymbols), model.MaxETFs))
+	add(len(c.Freedom.IndexSymbols) <= model.MaxIndices,
+		fmt.Sprintf("FREEDOM_INDEX_SYMBOLS lists %d symbols, the page shows at most %d", len(c.Freedom.IndexSymbols), model.MaxIndices))
 	add(len(c.Freedom.FXSymbols) <= model.MaxFX,
 		fmt.Sprintf("FREEDOM_FX_SYMBOLS lists %d pairs, the page shows at most %d", len(c.Freedom.FXSymbols), model.MaxFX))
 
@@ -346,6 +358,7 @@ func (c Config) validate() []error {
 		"PORTFOLIO_INTERVAL":         c.Intervals.Portfolio,
 		"NEWS_INTERVAL":              c.Intervals.News,
 		"QUOTE_INTERVAL":             c.Intervals.Quote,
+		"HISTORY_INTERVAL":           c.Intervals.History,
 		"CLAUDE_USAGE_INTERVAL":      c.Intervals.Claude,
 		"CODEX_USAGE_INTERVAL":       c.Intervals.Codex,
 		"ANTIGRAVITY_USAGE_INTERVAL": c.Intervals.Antigravity,

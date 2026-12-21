@@ -14,11 +14,9 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"maps"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
@@ -108,6 +106,7 @@ type Deps struct {
 	Portfolio   PortfolioSource
 	News        NewsSource
 	Quotes      QuoteSource
+	History     HistorySource
 	QuoteText   QuoteTextSource
 	Claude      UsageSource
 	Codex       UsageSource
@@ -712,6 +711,7 @@ func (a *App) fetchers() []struct {
 	}{
 		{iv.Weather, a.doWeather},
 		{iv.Markets, a.doMarkets},
+		{iv.History, a.doHistory},
 		{iv.Portfolio, a.doPortfolio},
 		{iv.News, a.doNews},
 		{iv.Quote, a.doQuoteText},
@@ -1043,110 +1043,4 @@ func (a *App) doUsage(ctx context.Context, name string, src UsageSource, id sour
 		return
 	}
 	set(u)
-}
-
-// doMarkets fetches all instrument quotes in one batch and splits them into
-// ETFs, Brent, and FX in the configured order. Every configured symbol gets a
-// card: a fresh quote, the last known one marked stale when the batch missed
-// it, or a placeholder (no Updated time) when it has never been seen.
-func (a *App) doMarkets(ctx context.Context) {
-	if a.deps.Quotes == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
-	defer cancel()
-
-	cfg := a.cfg.Freedom
-	symbols := make([]string, 0, len(cfg.ETFSymbols)+1+len(cfg.FXSymbols))
-	symbols = append(symbols, cfg.ETFSymbols...)
-	if cfg.BrentSymbol != "" {
-		symbols = append(symbols, cfg.BrentSymbol)
-	}
-	symbols = append(symbols, cfg.FXSymbols...)
-
-	fresh, err := a.deps.Quotes.Quotes(ctx, symbols)
-	if err != nil {
-		// Every configured symbol still gets a card — its last value flagged
-		// stale, or a placeholder — even when the very first round failed.
-		a.log.Warn("fetch markets", "err", err)
-		fresh = nil
-	}
-	now := a.now()
-	for sym, inst := range fresh {
-		inst.Freshness = model.Freshness{Updated: now}
-		fresh[sym] = inst
-	}
-	maps.Copy(a.lastQuotes, fresh)
-
-	quote := func(sym string) model.Instrument {
-		if inst, ok := fresh[sym]; ok {
-			return inst
-		}
-		if inst, ok := a.lastQuotes[sym]; ok {
-			inst.Stale = true // missed this round: keep the last value, flagged
-			return inst
-		}
-		return model.Instrument{Symbol: sym, Name: sym}
-	}
-
-	etfs := make([]model.Instrument, 0, len(cfg.ETFSymbols))
-	for _, sym := range cfg.ETFSymbols {
-		etfs = append(etfs, quote(sym))
-	}
-	var brent model.Instrument
-	if cfg.BrentSymbol != "" {
-		brent = quote(cfg.BrentSymbol)
-	}
-	brent.Symbol, brent.Name = "BRENT", "Brent Crude"
-
-	fx := make([]model.Instrument, 0, len(cfg.FXSymbols))
-	for _, sym := range cfg.FXSymbols {
-		inst := quote(sym)
-		inst.Symbol = fxDisplay(sym)
-		inst.Name = fxName(sym)
-		if quoteCur := pairQuoteCurrency(sym); quoteCur != "" {
-			inst.Currency = model.CurrencySymbol(quoteCur)
-		}
-		fx = append(fx, inst)
-	}
-	a.store.setMarkets(etfs, brent, fx)
-	if err != nil {
-		a.store.fail(srcMarkets)
-	}
-}
-
-// pairQuoteCurrency returns the quote currency of an FX pair ("EUR/RUR" →
-// "RUR"), or "" when sym is not a pair.
-func pairQuoteCurrency(sym string) string {
-	if i := strings.IndexAny(sym, "/_"); i > 0 && i < len(sym)-1 {
-		return strings.ToUpper(strings.TrimSpace(sym[i+1:]))
-	}
-	return ""
-}
-
-// fxDisplay normalises a Tradernet FX pair for the card title. The API quotes
-// the ruble under its legacy ISO code RUR (e.g. EUR/RUR); the familiar label is
-// RUB, so the title shows RUB while the request keeps the API's RUR symbol.
-func fxDisplay(pair string) string {
-	return strings.ReplaceAll(strings.ToUpper(pair), "RUR", "RUB")
-}
-
-// fxName maps a currency pair to a Russian label.
-func fxName(pair string) string {
-	base := pair
-	if i := strings.IndexAny(pair, "/_"); i > 0 {
-		base = pair[:i]
-	}
-	switch strings.ToUpper(base) {
-	case "EUR":
-		return "Евро"
-	case "USD":
-		return "Доллар"
-	case "CNY", "CNH":
-		return "Юань"
-	case "GBP":
-		return "Фунт"
-	default:
-		return base
-	}
 }

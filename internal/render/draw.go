@@ -34,15 +34,32 @@ func fillPanel(dc *gg.Context, x, y, w, h, radius float64) {
 	dc.Stroke()
 }
 
+// edgeBarW and edgeGlowW are the accent bar down a focal card's left edge and
+// the soft wash of its colour that fades out to the right of it.
+const (
+	edgeBarW  = 6
+	edgeGlowW = 170
+)
+
 // fillPanelEdge draws a panel with a vertical accent bar down its left edge,
-// used to make a card the focal point of its page (balance, Brent, …).
+// used to make a card the focal point of its page (balance, Brent, …). The
+// bar and a faint wash of its colour are clipped to the panel's rounded
+// outline, so the bar follows the corners instead of standing out past them.
 func fillPanelEdge(dc *gg.Context, x, y, w, h, radius float64, edgeHex string) {
 	fillPanel(dc, x, y, w, h, radius)
-	dc.SetHexColor(edgeHex)
-	dc.DrawRoundedRectangle(x, y, 7, h, radius)
+	dc.DrawRoundedRectangle(x, y, w, h, radius)
+	dc.Clip()
+	defer dc.ResetClip() // gg's Pop keeps the mask, so the clip is reset explicitly
+
+	glow := gg.NewLinearGradient(x, 0, x+edgeGlowW, 0)
+	glow.AddColorStop(0, withAlpha(edgeHex, 0.16))
+	glow.AddColorStop(1, withAlpha(edgeHex, 0))
+	dc.SetFillStyle(glow)
+	dc.DrawRectangle(x, y, edgeGlowW, h)
 	dc.Fill()
-	// Square off the bar's right side so only the outer corners stay rounded.
-	dc.DrawRectangle(x+4, y, 3, h)
+
+	dc.SetHexColor(edgeHex)
+	dc.DrawRectangle(x, y, edgeBarW, h)
 	dc.Fill()
 }
 
@@ -72,7 +89,7 @@ func (r *Renderer) chip(dc *gg.Context, s string, x, yc, ax, size float64, fgHex
 	dc.DrawRoundedRectangle(x0, y0, w, h, rad)
 	dc.Stroke()
 
-	r.text(dc, s, x0+w/2, yc, 0.5, fontBold, size, fgHex)
+	r.textMid(dc, s, x0+w/2, yc, 0.5, fontBold, size, fgHex)
 }
 
 // drawPercentageBar draws a rounded progress bar: a full-width track plus a
@@ -158,6 +175,25 @@ func (r *Renderer) text(dc *gg.Context, s string, x, y, ax float64, kind fontKin
 	dc.SetFontFace(r.fonts.face(kind, size))
 	dc.SetHexColor(hex)
 	dc.DrawStringAnchored(s, x, y, ax, 0.5)
+}
+
+// textMid draws s like text but with its capitals centred on y. text centres
+// the font's whole line box, which leaves capitals and digits about a fifth of
+// the size below y; textMid is for text that must line up with a drawn shape
+// (a bar, a dot, a pill).
+func (r *Renderer) textMid(dc *gg.Context, s string, x, y, ax float64, kind fontKind, size float64, hex string) {
+	r.text(dc, s, x, y-r.capOffset(kind, size), ax, kind, size, hex)
+}
+
+// capOffset is how far below y the text helper puts the middle of the
+// capitals: half the line box (gg's anchor) less half the cap height.
+func (r *Renderer) capOffset(kind fontKind, size float64) float64 {
+	m := r.fonts.face(kind, size).Metrics()
+	capH := float64(m.CapHeight) / 64
+	if capH <= 0 {
+		capH = 0.73 * size // DejaVu's cap height, should a face not report one
+	}
+	return float64(m.Height)/64/2 - capH/2
 }
 
 // measure returns the rendered width of s for the given font and size.

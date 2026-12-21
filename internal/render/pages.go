@@ -60,247 +60,329 @@ func (r *Renderer) staleChip(dc *gg.Context, x, yc, ax float64) {
 	r.chip(dc, "УСТАРЕЛО", x, yc, ax, 14, theme.accent2)
 }
 
-// drawDeltaBlock draws a status chip (arrow + percentage) over the signed
-// absolute change, right-aligned at xRight and centred on yc.
-func (r *Renderer) drawDeltaBlock(dc *gg.Context, xRight, yc float64, d model.Delta, currency string) {
-	col := deltaColor(d)
-	r.chip(dc, deltaChip(d, currency), xRight, yc-16, 1, 30, col)
-	r.text(dc, formatSignedAbs(d, currency, 2), xRight, yc+30, 1, fontRegular, 22, col)
+// chipW is the width chip draws s at the given size.
+func (r *Renderer) chipW(dc *gg.Context, s string, size float64) float64 {
+	return r.measure(dc, s, fontBold, size) + size*0.52*2
 }
+
+// Portfolio page geometry. Position rows share the height the balance card
+// leaves, within positionMinPitch..positionMaxPitch per row (card plus gap).
+const (
+	balanceH         = 150.0
+	balanceGap       = 16.0
+	positionGap      = 14.0
+	positionMinPitch = 104.0
+	positionMaxPitch = 140.0
+	allocationBarW   = 300.0
+	allocationBarH   = 8.0
+)
 
 func (r *Renderer) pagePortfolio(dc *gg.Context, snap model.Snapshot, area rect) {
 	y := r.sectionTitle(dc, area, "ПОРТФЕЛЬ")
 	p := snap.Portfolio
-
-	const totalH = 134
+	card := rect{x: area.x, y: y, w: area.w, h: balanceH}
 	if !fresh(p.Freshness, snap.Generated) {
 		// Never fetched (or too old to trust): a placeholder, never a 0 balance.
-		fillPanelEdge(dc, area.x, y, area.w, totalH, 18, theme.flat)
-		r.text(dc, "ОБЩИЙ БАЛАНС", area.x+30, y+36, 0, fontBold, 20, theme.muted)
-		r.text(dc, "—", area.x+30, y+94, 0, fontBold, 58, theme.muted)
-		r.text(dc, "нет данных", area.x+area.w-26, y+76, 1, fontRegular, 24, theme.muted)
+		fillPanelEdge(dc, card.x, card.y, card.w, card.h, 18, theme.flat)
+		r.textMid(dc, "ОБЩИЙ БАЛАНС", card.x+34, card.y+38, 0, fontBold, 19, theme.muted)
+		r.textMid(dc, "—", card.x+34, card.y+98, 0, fontBold, 58, theme.muted)
+		r.textMid(dc, "нет данных", card.x+card.w-28, card.y+80, 1, fontRegular, 24, theme.muted)
 		return
 	}
+	r.balanceCard(dc, card, p)
+	y += balanceH + balanceGap
 
+	if len(p.Positions) == 0 {
+		r.textMid(dc, "нет позиций", area.x+area.w/2, y+40, 0.5, fontRegular, 24, theme.muted)
+		return
+	}
+	bottom := area.y + area.h
+	pitch := (bottom - y + positionGap) / float64(len(p.Positions))
+	pitch = math.Max(positionMinPitch, math.Min(pitch, positionMaxPitch))
+	for i, pos := range p.Positions {
+		row := rect{x: area.x, y: y + float64(i)*pitch, w: area.w, h: pitch - positionGap}
+		if row.y+row.h > bottom+0.5 {
+			break // no room for another whole row
+		}
+		r.positionRow(dc, row, pos)
+	}
+}
+
+// balanceCard draws the account total: the balance on the left, the total
+// return (chip over the absolute profit) on the right, and an accent edge in
+// the return's direction.
+func (r *Renderer) balanceCard(dc *gg.Context, c rect, p model.Portfolio) {
 	edge := theme.flat
 	if p.TotalDeltaKnown {
 		edge = deltaColor(p.TotalDelta)
 	}
-	fillPanelEdge(dc, area.x, y, area.w, totalH, 18, edge)
-	r.text(dc, "ОБЩИЙ БАЛАНС", area.x+30, y+36, 0, fontBold, 20, theme.muted)
+	fillPanelEdge(dc, c.x, c.y, c.w, c.h, 18, edge)
+	left, right := c.x+34, c.x+c.w-28
+	const labelY = 38
+	r.textMid(dc, "ОБЩИЙ БАЛАНС", left, c.y+labelY, 0, fontBold, 19, theme.muted)
 	if p.Stale {
-		r.staleChip(dc, area.x+30+r.measure(dc, "ОБЩИЙ БАЛАНС", fontBold, 20)+14, y+36, 0)
+		r.staleChip(dc, left+r.measure(dc, "ОБЩИЙ БАЛАНС", fontBold, 19)+14, c.y+labelY, 0)
 	}
 
-	// Shrink the balance if needed so it never runs into the delta block on the
-	// right (which can be wide for large day changes).
+	// The return column comes first: its width bounds the balance, which
+	// shrinks rather than running into it.
 	blockW := 0.0
 	if p.TotalDeltaKnown {
-		blockW = math.Max(
-			r.measure(dc, deltaChip(p.TotalDelta, p.TotalCurrency), fontBold, 30)+30*0.52*2,
-			r.measure(dc, formatSignedAbs(p.TotalDelta, p.TotalCurrency, 2), fontRegular, 22),
-		)
+		const caption = "ДОХОДНОСТЬ"
+		col := deltaColor(p.TotalDelta)
+		chip := deltaChip(p.TotalDelta, p.TotalCurrency)
+		abs := formatSignedAbs(p.TotalDelta, p.TotalCurrency, 2)
+		r.textMid(dc, caption, right, c.y+labelY, 1, fontBold, 14, theme.faint)
+		r.chip(dc, chip, right, c.y+80, 1, 28, col)
+		r.textMid(dc, abs, right, c.y+124, 1, fontRegular, 22, col)
+		blockW = math.Max(r.chipW(dc, chip, 28), r.measure(dc, abs, fontRegular, 22))
 	}
 	balance := formatMoney(p.TotalValue, p.TotalCurrency, 2)
-	balSize := r.fitSize(dc, balance, fontBold, 58, 34, area.w-30-blockW-24)
-	balHex := theme.text
+	size := r.fitSize(dc, balance, fontBold, 58, 34, right-left-blockW-28)
+	hex := theme.text
 	if p.Stale {
-		balHex = theme.muted
+		hex = theme.muted
 	}
-	r.text(dc, balance, area.x+30, y+94, 0, fontBold, balSize, balHex)
-	if p.TotalDeltaKnown {
-		r.drawDeltaBlock(dc, area.x+area.w-26, y+76, p.TotalDelta, p.TotalCurrency)
+	r.textMid(dc, balance, left, c.y+98, 0, fontBold, size, hex)
+}
+
+// positionRow draws one holding. Left: symbol, quantity × name, and its share
+// of the portfolio as a meter. Right: its value over its profit (absolute,
+// then the percentage chip), kept well apart so the chip never crowds the
+// value. Vertical positions scale with the row height.
+func (r *Renderer) positionRow(dc *gg.Context, c rect, pos model.Position) {
+	fillPanel(dc, c.x, c.y, c.w, c.h, 16)
+	left, right := c.x+26, c.x+c.w-24
+	topY := c.y + c.h*0.30
+	nameY := c.y + c.h*0.555
+	pnlY := c.y + c.h*0.70
+	barY := c.y + c.h*0.80
+
+	price := formatMoney(pos.Value, pos.Currency, 2)
+	priceSize := r.fitSize(dc, price, fontMono, 30, 20, 320)
+	r.textMid(dc, price, right, topY, 1, fontMono, priceSize, theme.text)
+
+	col := deltaColor(pos.Delta)
+	chip := deltaChip(pos.Delta, pos.Currency)
+	r.chip(dc, chip, right, pnlY, 1, 20, col)
+	pnlLeft := right - r.chipW(dc, chip, 20)
+	if !pos.Delta.AbsMissing && !pos.Delta.PctMissing { // else the chip already shows it
+		abs := formatSignedAbs(pos.Delta, pos.Currency, 2)
+		r.textMid(dc, abs, pnlLeft-14, pnlY, 1, fontRegular, 19, col)
+		pnlLeft -= 14 + r.measure(dc, abs, fontRegular, 19)
 	}
-	y += totalH + 16
 
-	if len(p.Positions) == 0 {
-		r.text(dc, "нет позиций", area.x+area.w/2, y+40, 0.5, fontRegular, 24, theme.muted)
-		return
+	r.textMid(dc, r.fit(dc, pos.Symbol, fontBold, 30, 330), left, topY, 0, fontBold, 30, theme.text)
+	label := pos.Name
+	if pos.Qty > 0 {
+		label = strconv.FormatFloat(pos.Qty, 'f', -1, 64) + " × " + pos.Name
 	}
+	nameW := math.Min(allocationBarW+60, pnlLeft-24-left)
+	r.textMid(dc, r.fit(dc, label, fontRegular, 19, nameW), left, nameY, 0, fontRegular, 19, theme.muted)
 
-	const rowH = 108
-	maxRows := int((area.y + area.h - y) / rowH)
-	for i, pos := range p.Positions {
-		if i >= maxRows {
-			break
-		}
-		ry := y + float64(i)*rowH
-		ih := float64(rowH - 12)
-		fillPanel(dc, area.x, ry, area.w, ih, 14)
-
-		// Right column: price (top) over a delta chip, both right-aligned and
-		// kept apart so the chip never rides up into the price.
-		price := formatMoney(pos.Value, pos.Currency, 2)
-		priceSize := r.fitSize(dc, price, fontMono, 28, 20, 320)
-		r.text(dc, price, area.x+area.w-24, ry+34, 1, fontMono, priceSize, theme.text)
-		r.chip(dc, deltaChip(pos.Delta, pos.Currency), area.x+area.w-24, ry+68, 1, 20, deltaColor(pos.Delta))
-
-		// Left column: symbol over the holding name. The name is capped to the
-		// width of the allocation meter below it so the two form one tidy block
-		// instead of the name sprawling across the bar.
-		r.text(dc, r.fit(dc, pos.Symbol, fontBold, 30, 330), area.x+24, ry+34, 0, fontBold, 30, theme.text)
-		label := pos.Name
-		if pos.Qty > 0 {
-			label = strconv.FormatFloat(pos.Qty, 'f', -1, 64) + " × " + pos.Name
-		}
-		name := r.fit(dc, label, fontRegular, 20, 330)
-		r.text(dc, name, area.x+24, ry+62, 0, fontRegular, 20, theme.muted)
-
-		// Allocation meter: this holding's share of the total portfolio value —
-		// a glanceable sense of weighting, drawn as an underline along the row.
-		// Weights are computed in one currency by the source; without them (a
-		// rate was missing) no meter is drawn rather than a mixed-currency guess.
-		if pos.Weight > 0 {
-			frac := math.Min(pos.Weight, 1)
-			barY := ry + ih - 16
-			barW := 330.0
-			dc.SetColor(withAlpha(theme.stroke, 0.7))
-			dc.DrawRoundedRectangle(area.x+24, barY, barW, 6, 3)
-			dc.Fill()
-			fw := math.Max(barW*frac, 6)
-			dc.SetColor(withAlpha(theme.accent, 0.7))
-			dc.DrawRoundedRectangle(area.x+24, barY, fw, 6, 3)
-			dc.Fill()
-			r.text(dc, strconv.Itoa(int(math.Round(frac*100)))+"%", area.x+24+barW+16, barY+3, 0, fontBold, 18, theme.muted)
-		}
+	// Allocation meter: this holding's share of the total value. Weights are
+	// computed in one currency by the source; without them (a rate was
+	// missing) no meter is drawn rather than a mixed-currency guess.
+	if pos.Weight > 0 {
+		frac := math.Min(pos.Weight, 1)
+		top := barY - allocationBarH/2
+		dc.SetColor(withAlpha(theme.stroke, 0.8))
+		dc.DrawRoundedRectangle(left, top, allocationBarW, allocationBarH, allocationBarH/2)
+		dc.Fill()
+		dc.SetColor(withAlpha(theme.accent, 0.85))
+		dc.DrawRoundedRectangle(left, top, math.Max(allocationBarW*frac, allocationBarH), allocationBarH, allocationBarH/2)
+		dc.Fill()
+		pct := strconv.Itoa(int(math.Round(frac*100))) + "%"
+		r.textMid(dc, pct, left+allocationBarW+14, barY, 0, fontBold, 17, theme.muted)
 	}
 }
+
+// Markets page geometry: a 2×2 grid of ETF tiles, the index cards side by
+// side, the oil card, and the FX strip in what is left.
+const (
+	marketGap = 14.0
+	etfH      = 96.0
+	indexH    = 188.0
+	brentH    = 150.0
+	fxMaxH    = 136.0
+	cardPad   = 20.0
+)
 
 func (r *Renderer) pageMarkets(dc *gg.Context, snap model.Snapshot, area rect) {
 	y := r.sectionTitle(dc, area, "РЫНКИ")
+	now := snap.Generated
 
-	// ETF 2×2 grid.
-	const gap = 16
-	tileW := (area.w - gap) / 2
-	const etfH = 120
-	for i, inst := range snap.ETFs {
-		if i >= 4 {
-			break
-		}
-		col := float64(i % 2)
-		row := float64(i / 2)
-		tx := area.x + col*(tileW+gap)
-		ty := y + row*(etfH+gap)
-		r.instrumentTile(dc, tx, ty, tileW, etfH, inst, "", snap.Generated)
+	etfs := snap.ETFs[:min(len(snap.ETFs), model.MaxETFs)]
+	tileW := (area.w - marketGap) / 2
+	for i, inst := range etfs {
+		tile := rect{x: area.x + float64(i%2)*(tileW+marketGap), y: y + float64(i/2)*(etfH+marketGap), w: tileW, h: etfH}
+		r.etfTile(dc, tile, inst, now)
 	}
-	y += 2*etfH + gap + gap
+	y += float64((len(etfs)+1)/2) * (etfH + marketGap)
 
-	// Brent: full-width tile with an amber commodity edge.
-	const brentH = 108
-	r.instrumentTile(dc, area.x, y, area.w, brentH, snap.Brent, theme.accent2, snap.Generated)
-	y += brentH + gap
-
-	// FX: three tiles. The heading names the ruble only when every pair is
-	// quoted in it.
-	r.text(dc, fxHeading(snap.FX), area.x+2, y+14, 0, fontBold, 20, theme.muted)
-	y += 30
-	fxW := (area.w - 2*gap) / 3
-	fxH := area.y + area.h - y
-	if fxH > 150 {
-		fxH = 150
-	}
-	for i, fx := range snap.FX {
-		if i >= 3 {
-			break
+	if n := min(len(snap.Indices), model.MaxIndices); n > 0 {
+		w := (area.w - marketGap*float64(n-1)) / float64(n)
+		for i, inst := range snap.Indices[:n] {
+			r.indexCard(dc, rect{x: area.x + float64(i)*(w+marketGap), y: y, w: w, h: indexH}, inst, now)
 		}
-		tx := area.x + float64(i)*(fxW+gap)
-		r.fxTile(dc, tx, y, fxW, fxH, fx, snap.Generated)
+		y += indexH + marketGap
+	}
+
+	r.brentCard(dc, rect{x: area.x, y: y, w: area.w, h: brentH}, snap.Brent, now)
+	y += brentH + marketGap
+
+	if fx := snap.FX[:min(len(snap.FX), model.MaxFX)]; len(fx) > 0 {
+		r.fxStrip(dc, rect{x: area.x, y: y, w: area.w, h: math.Min(area.y+area.h-y, fxMaxH)}, fx, now)
 	}
 }
 
-// fxHeading titles the FX row.
-func fxHeading(fx []model.Instrument) string {
-	if len(fx) == 0 {
-		return "КУРСЫ ВАЛЮТ"
+// quoteChip draws a quote's day-change chip — or the stale marker in its
+// place — anchored like chip, and returns the width it took.
+func (r *Renderer) quoteChip(dc *gg.Context, inst model.Instrument, x, yc, ax, size float64) float64 {
+	s, col := deltaChip(inst.Delta, inst.Currency), deltaColor(inst.Delta)
+	if inst.Stale {
+		s, col, size = "УСТАРЕЛО", theme.accent2, 14
 	}
-	for _, f := range fx {
-		if f.Currency != "₽" {
-			return "КУРСЫ ВАЛЮТ"
-		}
-	}
-	return "КУРСЫ К РУБЛЮ"
+	r.chip(dc, s, x, yc, ax, size, col)
+	return r.chipW(dc, s, size)
 }
 
-// quoteValue draws a quote's price and its delta chip — or a stale marker in
-// place of the chip, or a placeholder when there is no usable price. ax/y
-// place the price; chipX/chipY/chipAx place the chip.
-type quoteSpot struct {
-	priceX, priceY, priceAx float64
-	priceSize, priceMin     float64
-	priceMaxW               float64
-	chipX, chipY, chipAx    float64
-	chipSize                float64
+// priceHex is the colour of a quote's price: muted while the quote is stale.
+func priceHex(inst model.Instrument) string {
+	if inst.Stale {
+		return theme.muted
+	}
+	return theme.text
 }
 
-func (r *Renderer) quoteValue(dc *gg.Context, inst model.Instrument, now time.Time, s quoteSpot) {
-	if !fresh(inst.Freshness, now) {
-		r.text(dc, "нет данных", s.priceX, s.priceY, s.priceAx, fontRegular, 20, theme.muted)
+// etfTile draws an ETF: symbol over name on the left, price over its day
+// change on the right.
+func (r *Renderer) etfTile(dc *gg.Context, c rect, inst model.Instrument, now time.Time) {
+	fillPanel(dc, c.x, c.y, c.w, c.h, 16)
+	if inst.Symbol == "" {
+		r.textMid(dc, "—", c.x+c.w/2, c.y+c.h/2, 0.5, fontRegular, 24, theme.muted)
 		return
+	}
+	left, right := c.x+cardPad, c.x+c.w-cardPad
+	topY, lowY := c.y+32, c.y+c.h-28
+
+	rightW := 0.0
+	if fresh(inst.Freshness, now) {
+		price := formatMoney(inst.Last, inst.Currency, 2)
+		size := r.fitSize(dc, price, fontMono, 28, 20, c.w*0.5)
+		r.textMid(dc, price, right, topY, 1, fontMono, size, priceHex(inst))
+		chipW := r.quoteChip(dc, inst, right, lowY, 1, 18)
+		rightW = math.Max(r.measure(dc, price, fontMono, size), chipW)
+	} else {
+		r.textMid(dc, "нет данных", right, topY, 1, fontRegular, 18, theme.muted)
+		rightW = r.measure(dc, "нет данных", fontRegular, 18)
+	}
+
+	textW := right - left - rightW - 16
+	r.textMid(dc, r.fit(dc, inst.Symbol, fontBold, 24, textW), left, topY, 0, fontBold, 24, theme.accent)
+	if inst.Name != "" {
+		r.textMid(dc, r.fit(dc, inst.Name, fontRegular, 16, textW), left, lowY, 0, fontRegular, 16, theme.muted)
+	}
+}
+
+// indexCard draws a stock index: its name and market with the day change,
+// the level with the month's move, and the month as a chart.
+func (r *Renderer) indexCard(dc *gg.Context, c rect, inst model.Instrument, now time.Time) {
+	fillPanel(dc, c.x, c.y, c.w, c.h, 16)
+	left, right := c.x+cardPad, c.x+c.w-cardPad
+	titleY, priceY := c.y+30, c.y+70
+
+	chipLeft := right
+	ok := fresh(inst.Freshness, now)
+	if ok {
+		chipLeft -= r.quoteChip(dc, inst, right, titleY, 1, 17)
+	}
+	title := r.fit(dc, inst.Symbol, fontBold, 22, chipLeft-left-16)
+	r.textMid(dc, title, left, titleY, 0, fontBold, 22, theme.text)
+	if inst.Name != "" {
+		x := left + r.measure(dc, title, fontBold, 22) + 10
+		r.textMid(dc, r.fit(dc, inst.Name, fontRegular, 15, chipLeft-x-12), x, titleY, 0, fontRegular, 15, theme.muted)
+	}
+
+	if !ok {
+		// Without a current quote the chart would end at a price the card does
+		// not show, so the whole card says "no data".
+		r.textMid(dc, "нет данных", left, priceY, 0, fontRegular, 20, theme.muted)
+		return
+	}
+	periodW := 0.0
+	if d, has := periodChange(inst.History); has {
+		periodW = r.measure(dc, deltaArrow(d)+" "+formatPct(d), fontBold, 18) + 10 + r.measure(dc, chartPeriodLabel, fontRegular, 15)
+	}
+	level := formatMoney(inst.Last, inst.Currency, 2)
+	size := r.fitSize(dc, level, fontMono, 30, 20, right-left-periodW-16)
+	r.textMid(dc, level, left, priceY, 0, fontMono, size, priceHex(inst))
+	r.drawPeriodChange(dc, right, priceY, 1, inst.History)
+	drawPriceChart(dc, rect{x: left, y: c.y + 100, w: right - left, h: c.h - 100 - 16}, inst.History, theme.accent)
+}
+
+// brentCard draws the oil price: name and unit, price with the day change and
+// the month's move on the left, the month as a chart across the right.
+func (r *Renderer) brentCard(dc *gg.Context, c rect, inst model.Instrument, now time.Time) {
+	fillPanelEdge(dc, c.x, c.y, c.w, c.h, 16, theme.accent2)
+	if inst.Symbol == "" {
+		r.textMid(dc, "—", c.x+c.w/2, c.y+c.h/2, 0.5, fontRegular, 24, theme.muted)
+		return
+	}
+	const colW = 280.0 // the text column; the chart takes the rest
+	left := c.x + 30
+	r.textMid(dc, inst.Symbol, left, c.y+32, 0, fontBold, 22, theme.text)
+	if inst.Name != "" {
+		r.textMid(dc, r.fit(dc, inst.Name, fontRegular, 15, colW-10), left, c.y+58, 0, fontRegular, 15, theme.muted)
+	}
+
+	priceY := c.y + 96
+	if !fresh(inst.Freshness, now) {
+		r.textMid(dc, "нет данных", left, priceY, 0, fontRegular, 20, theme.muted) // and no chart, as on indexCard
+		return
+	}
+	chip, chipSize := deltaChip(inst.Delta, inst.Currency), 17.0
+	if inst.Stale {
+		chip, chipSize = "УСТАРЕЛО", 14 // as quoteChip draws it
 	}
 	price := formatMoney(inst.Last, inst.Currency, 2)
-	size := r.fitSize(dc, price, fontMono, s.priceSize, s.priceMin, s.priceMaxW)
-	hex := theme.text
-	if inst.Stale {
-		hex = theme.muted
-	}
-	r.text(dc, price, s.priceX, s.priceY, s.priceAx, fontMono, size, hex)
-	if inst.Stale {
-		r.staleChip(dc, s.chipX, s.chipY, s.chipAx)
-		return
-	}
-	r.chip(dc, deltaChip(inst.Delta, inst.Currency), s.chipX, s.chipY, s.chipAx, s.chipSize, deltaColor(inst.Delta))
+	size := r.fitSize(dc, price, fontMono, 34, 22, colW-r.chipW(dc, chip, chipSize)-14)
+	r.textMid(dc, price, left, priceY, 0, fontMono, size, priceHex(inst))
+	r.quoteChip(dc, inst, left+r.measure(dc, price, fontMono, size)+14, priceY, 0, 17)
+	r.drawPeriodChange(dc, left, c.y+130, 0, inst.History)
+
+	chartX := c.x + 30 + colW + 16
+	drawPriceChart(dc, rect{x: chartX, y: c.y + 22, w: c.x + c.w - 24 - chartX, h: c.h - 44}, inst.History, theme.accent2)
 }
 
-// instrumentTile draws one quote card. A non-empty edgeHex adds a left accent
-// bar (used to flag the commodity row).
-func (r *Renderer) instrumentTile(dc *gg.Context, x, y, w, h float64, inst model.Instrument, edgeHex string, now time.Time) {
-	pad := 18.0
-	if edgeHex != "" {
-		fillPanelEdge(dc, x, y, w, h, 16, edgeHex)
-		pad = 24
-	} else {
-		fillPanel(dc, x, y, w, h, 16)
+// fxStrip draws the exchange rates as one panel split into columns: pair,
+// rate, day change.
+func (r *Renderer) fxStrip(dc *gg.Context, c rect, fxs []model.Instrument, now time.Time) {
+	fillPanel(dc, c.x, c.y, c.w, c.h, 16)
+	colW := c.w / float64(len(fxs))
+	for i, fx := range fxs {
+		x := c.x + float64(i)*colW
+		cx := x + colW/2
+		if i > 0 {
+			dc.SetHexColor(theme.strokeSoft)
+			dc.SetLineWidth(1.5)
+			dc.DrawLine(x, c.y+18, x, c.y+c.h-18)
+			dc.Stroke()
+		}
+		if fx.Symbol == "" {
+			r.textMid(dc, "—", cx, c.y+c.h/2, 0.5, fontRegular, 24, theme.muted)
+			continue
+		}
+		r.textMid(dc, r.fit(dc, fx.Symbol, fontBold, 19, colW-24), cx, c.y+26, 0.5, fontBold, 19, theme.accent)
+		if !fresh(fx.Freshness, now) {
+			r.textMid(dc, "нет данных", cx, c.y+c.h*0.5, 0.5, fontRegular, 18, theme.muted)
+			continue
+		}
+		rate := formatMoney(fx.Last, fx.Currency, 2)
+		size := r.fitSize(dc, rate, fontMono, 28, 18, colW-24)
+		r.textMid(dc, rate, cx, c.y+c.h*0.485, 0.5, fontMono, size, priceHex(fx))
+		r.quoteChip(dc, fx, cx, c.y+c.h-26, 0.5, 17)
 	}
-	if inst.Symbol == "" {
-		r.text(dc, "—", x+w/2, y+h/2, 0.5, fontRegular, 24, theme.muted)
-		return
-	}
-	r.text(dc, r.fit(dc, inst.Symbol, fontBold, 26, w-2*pad), x+pad, y+32, 0, fontBold, 26, theme.accent)
-	if inst.Name != "" {
-		r.text(dc, r.fit(dc, inst.Name, fontRegular, 17, w-pad-16), x+pad, y+58, 0, fontRegular, 17, theme.muted)
-	}
-
-	// Price and delta chip share one baseline so the row reads as a single value;
-	// the price shrinks to fit whatever room the chip leaves on a narrow tile.
-	chip := deltaChip(inst.Delta, inst.Currency)
-	chipSize := 21.0
-	if inst.Stale {
-		chip, chipSize = "УСТАРЕЛО", 14
-	}
-	chipW := r.measure(dc, chip, fontBold, chipSize) + chipSize*0.52*2
-	valY := y + h - 28
-	r.quoteValue(dc, inst, now, quoteSpot{
-		priceX: x + pad, priceY: valY, priceSize: 32, priceMin: 22, priceMaxW: w - pad - 18 - chipW - 14,
-		chipX: x + w - 18, chipY: valY, chipAx: 1, chipSize: 21,
-	})
-}
-
-func (r *Renderer) fxTile(dc *gg.Context, x, y, w, h float64, fx model.Instrument, now time.Time) {
-	fillPanel(dc, x, y, w, h, 16)
-	if fx.Symbol == "" {
-		r.text(dc, "—", x+w/2, y+h/2, 0.5, fontRegular, 24, theme.muted)
-		return
-	}
-	r.text(dc, r.fit(dc, fx.Symbol, fontBold, 24, w-28), x+16, y+34, 0, fontBold, 24, theme.accent)
-	if fx.Name != "" {
-		r.text(dc, r.fit(dc, fx.Name, fontRegular, 18, w-28), x+16, y+60, 0, fontRegular, 18, theme.muted)
-	}
-	// Price over the delta chip, both anchored to the bottom with even padding so
-	// the chip can never spill past the rounded panel edge.
-	r.quoteValue(dc, fx, now, quoteSpot{
-		priceX: x + 16, priceY: y + h - 60, priceSize: 26, priceMin: 18, priceMaxW: w - 28,
-		chipX: x + 16, chipY: y + h - 28, chipSize: 19,
-	})
 }
 
 // usageSlot is one rate-limit window shown in a provider panel.

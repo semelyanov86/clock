@@ -224,10 +224,10 @@ func TestStoreSnapshotIsolation(t *testing.T) {
 	s := newStore(config.Intervals{})
 	now := time.Now()
 
-	s.setMarkets([]model.Instrument{{Symbol: "A"}}, model.Instrument{}, nil)
+	s.setMarkets(marketRound{etfs: []model.Instrument{{Symbol: "A"}}})
 	snap1 := s.snapshot(now)
 
-	s.setMarkets([]model.Instrument{{Symbol: "B"}}, model.Instrument{}, nil)
+	s.setMarkets(marketRound{etfs: []model.Instrument{{Symbol: "B"}}})
 	snap2 := s.snapshot(now)
 
 	if snap1.ETFs[0].Symbol != "A" {
@@ -244,14 +244,14 @@ func TestDoMarketsMapping(t *testing.T) {
 		Device: config.Device{Timeout: time.Second},
 		Freedom: config.Freedom{
 			ETFSymbols:  []string{"A", "B"},
-			BrentSymbol: "BR",
+			BrentSymbol: "BRNT.EU",
 			FXSymbols:   []string{"EUR/RUB", "USD/RUB"},
 		},
 	}
 	deps := Deps{Quotes: fakeQuotes{m: map[string]model.Instrument{
 		"A":       {Symbol: "A", Last: 1},
 		"B":       {Symbol: "B", Last: 2},
-		"BR":      {Symbol: "BR", Last: 80},
+		"BRNT.EU": {Symbol: "BRNT.EU", Last: 80},
 		"EUR/RUB": {Symbol: "EUR/RUB", Last: 98},
 		"USD/RUB": {Symbol: "USD/RUB", Last: 91},
 	}}}

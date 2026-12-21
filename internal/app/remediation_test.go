@@ -589,12 +589,12 @@ func TestDoMarketsGivesEveryConfiguredSymbolACard(t *testing.T) {
 		Intervals: config.Intervals{Markets: time.Minute},
 		Freedom: config.Freedom{
 			ETFSymbols:  []string{"A", "NEVER"},
-			BrentSymbol: "BR",
+			BrentSymbol: "BRNT.EU",
 			FXSymbols:   []string{"EUR/RUR", "EUR/USD", "CNY/RUR"},
 		},
 	}
 	src := &seqQuotes{batches: []map[string]model.Instrument{
-		{"A": {Symbol: "A", Last: 1}, "BR": {Symbol: "BR", Last: 80}, "EUR/RUR": {Last: 98}, "EUR/USD": {Last: 1.1}, "CNY/RUR": {Last: 12}},
+		{"A": {Symbol: "A", Last: 1}, "BRNT.EU": {Symbol: "BRNT.EU", Last: 80}, "EUR/RUR": {Last: 98}, "EUR/USD": {Last: 1.1}, "CNY/RUR": {Last: 12}},
 		{"A": {Symbol: "A", Last: 2}, "EUR/RUR": {Last: 99}, "EUR/USD": {Last: 1.2}},
 	}}
 	a := New(cfg, testLogger(), Deps{Quotes: src})

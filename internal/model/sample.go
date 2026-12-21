@@ -1,6 +1,9 @@
 package model
 
-import "time"
+import (
+	"math"
+	"time"
+)
 
 // SampleSnapshot returns a fully populated snapshot with plausible fake data.
 // It is used by the `--fake` preview mode so the layout can be iterated without
@@ -48,7 +51,14 @@ func SampleSnapshot(now time.Time) Snapshot {
 			{Freshness: fresh, Symbol: "IBCI.EU", Name: "iShares € Infl Bond", Last: 100.24, Currency: "€", Delta: Delta{Abs: 0.91, Pct: 0.92}},
 			{Freshness: fresh, Symbol: "4GLD.EU", Name: "Xetra-Gold", Last: 53.00, Currency: "€", Delta: Delta{Abs: -0.37, Pct: -0.69}},
 		},
-		Brent: Instrument{Freshness: fresh, Symbol: "BRENT", Name: "Brent Crude", Last: 82.43, Currency: "$", Delta: Delta{Abs: -0.61, Pct: -0.73}},
+		Indices: []Instrument{
+			{Freshness: fresh, Ticker: "SP500.IDX", Symbol: "S&P 500", Name: "США", Last: 7335.19, Delta: Delta{Abs: 33.86, Pct: 0.46},
+				History: sampleHistory(7180, 7335.19, 22, 1.3)},
+			{Freshness: fresh, Ticker: "DAX.IDX", Symbol: "DAX", Name: "Германия", Last: 25785.64, Delta: Delta{Abs: 320.76, Pct: 1.26},
+				History: sampleHistory(25900, 25785.64, 22, 4.4)},
+		},
+		Brent: Instrument{Freshness: fresh, Ticker: "BRF7", Symbol: "BRENT", Name: "фьючерс · $ за баррель", Last: 90.53, Currency: "$",
+			Delta: Delta{Abs: -0.07, Pct: -0.08}, History: sampleHistory(92.97, 90.53, 26, 0.7)},
 		FX: []Instrument{
 			{Freshness: fresh, Symbol: "EUR/RUB", Name: "Евро", Last: 98.72, Currency: "₽", Delta: Delta{Abs: 0.34, Pct: 0.35}},
 			{Freshness: fresh, Symbol: "USD/RUB", Name: "Доллар", Last: 91.05, Currency: "₽", Delta: Delta{Abs: -0.18, Pct: -0.20}},
@@ -103,4 +113,18 @@ func SampleSnapshot(now time.Time) Snapshot {
 			},
 		},
 	}
+}
+
+// sampleHistory returns n deterministic daily closes drifting from first to
+// last with a few market-like swings, so previews show a believable chart.
+func sampleHistory(first, last float64, n int, phase float64) []float64 {
+	out := make([]float64, n)
+	swing := math.Abs(last-first)*0.6 + first*0.008
+	for i := range out {
+		t := float64(i) / float64(n-1)
+		wave := math.Sin(t*7.3+phase)*0.6 + math.Sin(t*17.9+phase*2)*0.25
+		out[i] = first + (last-first)*t + swing*wave*math.Sin(t*math.Pi)
+	}
+	out[n-1] = last
+	return out
 }

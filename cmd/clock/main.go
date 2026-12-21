@@ -263,6 +263,7 @@ func wire(cfg config.Config, log *slog.Logger, rnd *render.Renderer) app.Deps {
 	deps.Portfolio = fr
 	deps.News = fr
 	deps.Quotes = fr
+	deps.History = fr
 	return deps
 }
 

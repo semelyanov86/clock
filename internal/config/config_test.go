@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // envMap is an isolated environment for LoadFrom: tests never read the
@@ -49,6 +50,15 @@ func TestLoadValidDefaults(t *testing.T) {
 	}
 	if c.Claude.CredentialsPath != "" {
 		t.Errorf("CredentialsPath without HOME = %q, want empty", c.Claude.CredentialsPath)
+	}
+	if got := strings.Join(c.Freedom.IndexSymbols, ","); got != "SP500.IDX,DAX.IDX" {
+		t.Errorf("default indices = %q", got)
+	}
+	if c.Freedom.BrentSymbol != "BR" {
+		t.Errorf("default Brent = %q, want the rolling front-month future BR", c.Freedom.BrentSymbol)
+	}
+	if c.Intervals.History != 30*time.Minute {
+		t.Errorf("history interval = %v, want 30m", c.Intervals.History)
 	}
 }
 
@@ -238,7 +248,13 @@ func TestLoadMarketsCapacity(t *testing.T) {
 	if _, err := load(envMap{"FREEDOM_FX_SYMBOLS": "A/B,C/D,E/F,G/H"}); err == nil || !strings.Contains(err.Error(), "FREEDOM_FX_SYMBOLS") {
 		t.Errorf("4 FX pairs: err = %v, want a capacity error", err)
 	}
-	if _, err := load(envMap{"FREEDOM_ETF_SYMBOLS": "A,B,C,D", "FREEDOM_FX_SYMBOLS": "A/B,C/D,E/F"}); err != nil {
+	if _, err := load(envMap{"FREEDOM_INDEX_SYMBOLS": "A.IDX,B.IDX,C.IDX"}); err == nil || !strings.Contains(err.Error(), "FREEDOM_INDEX_SYMBOLS") {
+		t.Errorf("3 indices: err = %v, want a capacity error", err)
+	}
+	if _, err := load(envMap{"HISTORY_INTERVAL": "0s"}); err == nil || !strings.Contains(err.Error(), "HISTORY_INTERVAL") {
+		t.Errorf("zero history interval: err = %v", err)
+	}
+	if _, err := load(envMap{"FREEDOM_ETF_SYMBOLS": "A,B,C,D", "FREEDOM_INDEX_SYMBOLS": "A.IDX,B.IDX", "FREEDOM_FX_SYMBOLS": "A/B,C/D,E/F"}); err != nil {
 		t.Errorf("full page: %v", err)
 	}
 }

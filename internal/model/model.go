@@ -156,11 +156,13 @@ type WeatherDay struct {
 // Quotes of the day are exempt — a quotation does not describe the present.
 const MaxDataAge = 24 * time.Hour
 
-// MaxETFs and MaxFX are how many ETF and FX cards the markets page has room
-// for; configuration with more symbols is rejected rather than cut silently.
+// MaxETFs, MaxIndices and MaxFX are how many ETF, index and FX cards the
+// markets page has room for; configuration with more symbols is rejected rather
+// than cut silently.
 const (
-	MaxETFs = 4
-	MaxFX   = 3
+	MaxETFs    = 4
+	MaxIndices = 2
+	MaxFX      = 3
 )
 
 // Freshness records when a block of data was last fetched successfully and
@@ -188,17 +190,31 @@ type Weather struct {
 	Days  []WeatherDay  // next few days
 }
 
-// Instrument is a tradable quote: an ETF, a commodity, or an FX pair. For FX
+// Instrument is a quote: an ETF, an index, a commodity, or an FX pair. For FX
 // pairs Symbol is the pair (e.g. "EUR/RUB"), Last is the rate, and Currency is
-// the quote currency symbol. Freshness is tracked per instrument, so one stale
-// symbol in a partial batch is flagged on its own card.
+// the quote currency symbol; an index has no Currency (it is quoted in
+// points). Freshness is tracked per instrument, so one stale symbol in a
+// partial batch is flagged on its own card.
 type Instrument struct {
 	Freshness
+	// Ticker is the broker symbol the quote was requested under (e.g.
+	// "SP500.IDX"); Symbol is the label the card shows ("S&P 500").
+	Ticker   string
 	Symbol   string
 	Name     string
 	Last     float64
 	Currency string
 	Delta    Delta
+	// History is the recent daily closing prices, oldest first and ending at
+	// the current price, for the card's chart; empty when there is none.
+	History []float64
+}
+
+// PricePoint is one bar of an instrument's price history: the bar's start and
+// its closing (or, for today's bar, latest) price.
+type PricePoint struct {
+	Time  time.Time
+	Close float64
 }
 
 // Position is a single holding in the portfolio. Value/Delta are in the
@@ -276,9 +292,11 @@ type Snapshot struct {
 	Weather   Weather
 	Portfolio Portfolio
 	ETFs      []Instrument
-	Brent     Instrument
-	FX        []Instrument
-	News      []NewsItem
+	// Indices are the stock market indices (US and European by default).
+	Indices []Instrument
+	Brent   Instrument
+	FX      []Instrument
+	News    []NewsItem
 	// NewsStale marks the headlines as left over from an earlier refresh.
 	NewsStale bool
 	Quotes    []Quote

@@ -278,17 +278,12 @@ func TestRenderStates(t *testing.T) {
 	}
 }
 
-func TestFreshAndHeadings(t *testing.T) {
+func TestFresh(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
 	if fresh(model.Freshness{}, now) || !fresh(model.Freshness{Updated: now}, now) ||
 		fresh(model.Freshness{Updated: now.Add(-25 * time.Hour)}, now) {
 		t.Error("fresh")
-	}
-	rub := []model.Instrument{{Currency: "₽"}, {Currency: "₽"}}
-	if fxHeading(rub) != "КУРСЫ К РУБЛЮ" || fxHeading(append(rub, model.Instrument{Currency: "$"})) != "КУРСЫ ВАЛЮТ" ||
-		fxHeading(nil) != "КУРСЫ ВАЛЮТ" {
-		t.Error("fxHeading")
 	}
 }
 

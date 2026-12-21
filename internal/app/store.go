@@ -1,6 +1,7 @@
 package app
 
 import (
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -30,15 +31,18 @@ func staleAfter(interval time.Duration) time.Duration {
 type store struct {
 	limits storeLimits
 
-	mu          sync.RWMutex
-	weather     model.Weather
-	weatherErr  bool
-	portfolio   model.Portfolio
-	portErr     bool
-	etfs        []model.Instrument
-	brent       model.Instrument
-	fx          []model.Instrument
-	marketsErr  bool
+	mu         sync.RWMutex
+	weather    model.Weather
+	weatherErr bool
+	portfolio  model.Portfolio
+	portErr    bool
+	etfs       []model.Instrument
+	indices    []model.Instrument
+	brent      model.Instrument
+	fx         []model.Instrument
+	marketsErr bool
+	// history holds each charted ticker's daily bars and when they arrived.
+	history     map[string]historyEntry
 	news        []model.NewsItem
 	newsUpdated time.Time
 	newsErr     bool
@@ -46,6 +50,12 @@ type store struct {
 	claude      model.ProviderUsage
 	codex       model.ProviderUsage
 	antigravity model.ProviderUsage
+}
+
+// historyEntry is the last good price history of one ticker.
+type historyEntry struct {
+	bars []model.PricePoint
+	at   time.Time
 }
 
 // storeLimits are the per-source staleness limits.
@@ -119,11 +129,23 @@ func (s *store) setPortfolio(p model.Portfolio, at time.Time) {
 // setMarkets stores one quote round. Each instrument carries its own
 // freshness (see App.doMarkets), so a symbol missing from a partial batch keeps
 // its older timestamp.
-func (s *store) setMarkets(etfs []model.Instrument, brent model.Instrument, fx []model.Instrument) {
+func (s *store) setMarkets(m marketRound) {
 	s.mu.Lock()
-	s.etfs, s.brent, s.fx = slices.Clone(etfs), brent, slices.Clone(fx)
+	s.etfs, s.indices, s.brent, s.fx = slices.Clone(m.etfs), slices.Clone(m.indices), m.brent, slices.Clone(m.fx)
 	s.marketsErr = false
 	s.mu.Unlock()
+}
+
+// setHistory stores the daily bars of one charted ticker. Entries too old to
+// chart are dropped, so a rolled-over future's ticker does not linger.
+func (s *store) setHistory(ticker string, bars []model.PricePoint, at time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.history == nil {
+		s.history = make(map[string]historyEntry)
+	}
+	maps.DeleteFunc(s.history, func(_ string, h historyEntry) bool { return at.Sub(h.at) > model.MaxDataAge })
+	s.history[ticker] = historyEntry{bars: slices.Clone(bars), at: at}
 }
 
 func (s *store) setNews(n []model.NewsItem, at time.Time) {
@@ -179,6 +201,11 @@ func (s *store) snapshot(now time.Time) model.Snapshot {
 	}
 	brent := s.brent
 	brent.Stale = stale(brent.Freshness, s.marketsErr || brent.Stale, now, s.limits.markets)
+	brent = s.withChart(brent, now)
+	indices := markets(s.indices)
+	for i := range indices {
+		indices[i] = s.withChart(indices[i], now)
+	}
 
 	// Headlines older than MaxDataAge are dropped rather than shown as news;
 	// the quotes of the day are exempt (a quotation does not age).
@@ -192,6 +219,7 @@ func (s *store) snapshot(now time.Time) model.Snapshot {
 		Weather:     weather,
 		Portfolio:   portfolio,
 		ETFs:        markets(s.etfs),
+		Indices:     indices,
 		Brent:       brent,
 		FX:          markets(s.fx),
 		News:        news,
@@ -201,6 +229,18 @@ func (s *store) snapshot(now time.Time) model.Snapshot {
 		Codex:       usageAt(s.codex, now, s.limits.codex),
 		Antigravity: usageAt(s.antigravity, now, s.limits.antigravity),
 	}
+}
+
+// withChart attaches the chart of inst's ticker, built from its stored bars
+// and its live quote; bars older than MaxDataAge draw no chart. The caller
+// holds the read lock and has already computed inst.Stale.
+func (s *store) withChart(inst model.Instrument, now time.Time) model.Instrument {
+	inst.History = nil
+	h, ok := s.history[inst.Ticker]
+	if ok && inst.Ticker != "" && now.Sub(h.at) <= model.MaxDataAge {
+		inst.History = chartSeries(h.bars, inst, now)
+	}
+	return inst
 }
 
 // stale reports whether data with freshness f must be flagged at now: its last
