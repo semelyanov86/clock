@@ -1,158 +1,164 @@
-// Package freedom is a read-only client for the Freedom24 / Tradernet session
-// API. It authenticates with login+password (authByLogin), keeps the returned
-// SID, and reads the portfolio (getUserPositions), market reviews
-// (getMarketReviews) and instrument quotes (getSecurityInfo). It never sends a
-// trading command.
+// Package freedom is a read-only client for the Freedom24 / Tradernet API v3.
+// It reads the portfolio (getUserPositions), market reviews (getMarketReviews)
+// and instrument quotes (getStockQuotesJson). It never sends a trading command.
 //
-// Session mode: authByLogin's viewOnlyMode follows WithViewOnly. The package
-// default is view-only, but the service configures a full session
-// (FREEDOM_VIEW_ONLY=false) because Tradernet withholds the per-position
-// breakdown and the real account total from a view-only session (verified E2E
-// on 2026-06-07). Safety comes from the client only issuing read commands.
+// Authentication is the official API key pair, with no login, password or
+// session: every request is signed on its own. Per the official docs
+// (freedom24.com/tradernet-api/auth-api) and the official tradernet-sdk, a
+// request is an HTTPS POST to <gateway>/<command> whose body is the command's
+// parameters as JSON, carrying three headers:
 //
-// Transport (confirmed against the official docs): every request is an HTTPS
-// POST to the API gateway with a single form field "q" holding a JSON string
-// {"cmd":..,"SID":..,"params":..}. authByLogin returns {"success":true,
-// "logged":true,"SID":".."}; the SID is echoed back on every subsequent call.
-// The gateway sits behind Cloudflare, which rejects the default Go User-Agent
+//	X-NtApi-PublicKey  the public key
+//	X-NtApi-Timestamp  the current Unix time in seconds
+//	X-NtApi-Sig        hex(HMAC-SHA256(private key, body + timestamp))
+//
+// The private key never leaves the process. Verified live on 2026-12-21: the
+// gateway answers HTTP 403 "Invalid signature provided" to a bad signature and
+// HTTP 406 "Request is outdated" to a timestamp two minutes old (so every
+// request is signed afresh), and it accepts a repeated timestamp, so concurrent
+// requests need no coordination.
+//
+// The gateway sits behind Cloudflare, which rejected the default Go User-Agent
 // and the deploy server's IPv6 address, so requests carry a browser User-Agent
 // and are dialled over IPv4 only. Redirects are never followed.
 package freedom
 
 import (
+	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
-	"net/http/cookiejar"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/semelyanov86/clock/internal/hardening"
 	"github.com/semelyanov86/clock/internal/model"
 )
 
-// DefaultAPIURL is the Tradernet API gateway used by the official docs.
+// DefaultAPIURL is the Tradernet API v3 gateway from the official docs; the
+// command name is appended as the last path segment.
 const DefaultAPIURL = "https://tradernet.com/api"
 
-// Client is a session-authenticated Freedom24 client. It is safe for
-// concurrent use: concurrent callers share one session and one login.
+// The read commands the client sends. getUserPositions is not in the public
+// docs but is served to a signed request; it is used instead of the documented
+// getPositionJson because only it carries the broker's own account total
+// (net_assets), the figure the Freedom24 app shows.
+const (
+	cmdPositions = "getUserPositions"
+	cmdReviews   = "getMarketReviews"
+	cmdQuotes    = "getStockQuotesJson"
+)
+
+// ErrMissingKeys reports that the API key pair is incomplete.
+var ErrMissingKeys = errors.New("tradernet api public and private keys are both required")
+
+// Client is a Freedom24 API v3 client signed with an API key pair. It holds no
+// session and is safe for concurrent use.
 type Client struct {
-	login     string
-	password  string
-	userID    string
-	baseURL   string
-	httpc     *http.Client
-	log       *slog.Logger
-	logBodies bool
-	viewOnly  bool
-
-	// authSem (capacity 1) serialises authByLogin so concurrent fetchers issue
-	// one login. A channel rather than a mutex so waiting honours ctx.
-	authSem chan struct{}
-	mu      sync.Mutex
-	sid     string
-	gen     uint64 // incremented on every successful login
-
-	// loginErr is the last failed login and loginRetryAt when the next attempt
-	// may run. Until then every caller — the requests that queued behind the
-	// failed login and the rest of a quote batch — gets that same error instead
-	// of sending another authByLogin with the same (wrong) credentials.
-	// Guarded by authSem.
-	loginErr     error
-	loginRetryAt time.Time
-	now          func() time.Time
-
-	quoteRound atomic.Uint64 // rotates the first symbol of each Quotes batch
+	publicKey  string
+	privateKey []byte
+	baseURL    string
+	gateway    *url.URL // parsed baseURL; commands are joined onto its path
+	timeout    time.Duration
+	httpc      *http.Client
+	log        *slog.Logger
+	logBodies  bool
+	now        func() time.Time
 }
 
-// HTTPError is a non-200 answer from the gateway. The body is not kept: it may
-// hold account data and is never needed to handle the failure.
+// HTTPError is a non-200 answer from the gateway. Message is the gateway's
+// error text when it is plain words (see safeMessage), such as "Invalid
+// signature provided"; the rest of the body is not kept.
 type HTTPError struct {
-	Cmd    string
-	Status int
+	Cmd     string
+	Status  int
+	Message string
 }
 
-func (e *HTTPError) Error() string { return fmt.Sprintf("%s: http %d", e.Cmd, e.Status) }
-
-// errSessionRejected reports that the gateway still refused the session after a
-// fresh login, so the request is not retried again.
-var errSessionRejected = errors.New("session rejected after re-login")
+func (e *HTTPError) Error() string {
+	if e.Message != "" {
+		return fmt.Sprintf("%s: http %d: %s", e.Cmd, e.Status, e.Message)
+	}
+	return fmt.Sprintf("%s: http %d", e.Cmd, e.Status)
+}
 
 // maxResponseBytes caps a single API response to guard against runaway reads.
 const maxResponseBytes = 4 << 20
 
-// loginRetryDelay is how long a failed login is reused before the next attempt.
-const loginRetryDelay = time.Minute
-
-// perQuoteTimeout bounds one getSecurityInfo call inside a Quotes batch. A quote
-// normally answers in well under a second; the cap keeps a stalled ticker from
-// spending the caller's whole budget on itself.
-const perQuoteTimeout = 6 * time.Second
+// defaultTimeout bounds one request when the caller's context has no tighter
+// deadline.
+const defaultTimeout = 30 * time.Second
 
 // userAgent is a browser-like User-Agent. The Tradernet gateway sits behind a
-// WAF (Cloudflare) that returns HTTP 403 to the default Go User-Agent, so every
-// request must present a realistic browser identity.
+// WAF (Cloudflare) that returned HTTP 403 to the default Go User-Agent.
 const userAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
 	"(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
 // Option customises a Client.
 type Option func(*Client)
 
-// WithHTTPClient overrides the HTTP client (used in tests).
-func WithHTTPClient(h *http.Client) Option { return func(c *Client) { c.httpc = h } }
+// WithAPIURL overrides the gateway (DefaultAPIURL); empty keeps the default.
+func WithAPIURL(u string) Option {
+	u = strings.TrimSpace(u)
+	return func(c *Client) {
+		if u != "" {
+			c.baseURL = u
+		}
+	}
+}
+
+// WithTimeout overrides the per-request timeout (30 s by default).
+func WithTimeout(d time.Duration) Option { return func(c *Client) { c.timeout = d } }
+
+// WithLogger sets the logger (slog.Default when unset).
+func WithLogger(l *slog.Logger) Option { return func(c *Client) { c.log = l } }
 
 // WithBodyLogging enables debug logging of response bodies for E2E debugging.
-// Even then the authByLogin answer is never logged, and in other bodies every
-// field whose name suggests a credential or identity (SID, login, password,
-// token, user id, e-mail, phone, …) is masked; non-JSON bodies are logged by
-// length only. The remaining account figures are what the option is for, so it
-// must stay off in normal operation.
+// Even then every field whose name suggests a credential or identity (login,
+// token, user id, e-mail, phone, …) is masked, free text is replaced, and a
+// non-JSON body is logged by length only. The remaining account figures are
+// what the option is for, so it must stay off in normal operation.
 func WithBodyLogging(on bool) Option { return func(c *Client) { c.logBodies = on } }
 
-// WithViewOnly sets the authByLogin viewOnlyMode flag. View-only is the
-// package default (the session cannot trade), but Tradernet then returns no
-// per-position portfolio breakdown and an aggregate that is not the real
-// balance; pass false to receive positions. Either way the client only reads.
-func WithViewOnly(on bool) Option { return func(c *Client) { c.viewOnly = on } }
-
-// New returns a Freedom24 client. apiURL defaults to DefaultAPIURL when empty.
-func New(login, password, userID, apiURL string, timeout time.Duration, log *slog.Logger, opts ...Option) (*Client, error) {
-	jar, err := cookiejar.New(nil)
-	if err != nil {
-		return nil, fmt.Errorf("cookie jar: %w", err)
-	}
-	if log == nil {
-		log = slog.Default()
-	}
-	if apiURL == "" {
-		apiURL = DefaultAPIURL
+// New returns a client that signs every request with the given key pair.
+func New(publicKey, privateKey string, opts ...Option) (*Client, error) {
+	publicKey, privateKey = strings.TrimSpace(publicKey), strings.TrimSpace(privateKey)
+	if publicKey == "" || privateKey == "" {
+		return nil, ErrMissingKeys
 	}
 	c := &Client{
-		login:    login,
-		password: password,
-		userID:   userID,
-		baseURL:  strings.TrimRight(apiURL, "/"),
-		httpc: &http.Client{
-			Timeout:       timeout,
-			Jar:           jar,
-			Transport:     ipv4Transport(),
-			CheckRedirect: hardening.NoRedirect, // credentials must not follow a redirect
-		},
-		log:      log,
-		viewOnly: true, // package default; WithViewOnly(false) opts into positions
-		authSem:  make(chan struct{}, 1),
-		now:      time.Now,
+		publicKey:  publicKey,
+		privateKey: []byte(privateKey),
+		baseURL:    DefaultAPIURL,
+		timeout:    defaultTimeout,
+		now:        time.Now,
 	}
 	for _, o := range opts {
 		o(c)
+	}
+	gw, err := url.Parse(c.baseURL)
+	if err != nil || gw.Scheme == "" || gw.Host == "" {
+		// The URL itself is not repeated: it may carry a query the error must not leak.
+		return nil, errors.New("invalid tradernet api url")
+	}
+	c.gateway = gw
+	if c.log == nil {
+		c.log = slog.Default()
+	}
+	c.httpc = &http.Client{
+		Timeout:       c.timeout,
+		Transport:     ipv4Transport(),
+		CheckRedirect: hardening.NoRedirect, // a signed request must not follow a redirect
 	}
 	return c, nil
 }
@@ -170,39 +176,172 @@ func ipv4Transport() *http.Transport {
 	return t
 }
 
-// request is the "q" envelope of every gateway call.
-type request struct {
-	Cmd    string `json:"cmd"`
-	SID    string `json:"SID,omitempty"`
-	Params any    `json:"params,omitempty"`
+// sign returns the request signature: hex HMAC-SHA256 of the body followed by
+// the timestamp, keyed with the private key.
+func (c *Client) sign(body []byte, timestamp string) string {
+	mac := hmac.New(sha256.New, c.privateKey)
+	mac.Write(body)
+	mac.Write([]byte(timestamp))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
-// userIDParam is a Tradernet user id: sent as a JSON number when numeric (the
-// gateway's own type), otherwise as a string.
-type userIDParam string
-
-func (u userIDParam) MarshalJSON() ([]byte, error) {
-	if n, err := strconv.ParseInt(string(u), 10, 64); err == nil {
-		return []byte(strconv.FormatInt(n, 10)), nil
+// call sends one signed command and returns the response body. params is
+// marshalled as the JSON body; nil sends an empty object. A non-200 status is
+// an *HTTPError.
+func (c *Client) call(ctx context.Context, cmd string, params any) (json.RawMessage, error) {
+	if params == nil {
+		params = struct{}{}
 	}
-	b, err := json.Marshal(string(u))
+	body, err := json.Marshal(params)
 	if err != nil {
-		return nil, fmt.Errorf("marshal user id: %w", err)
+		return nil, fmt.Errorf("marshal %s params: %w", cmd, err)
 	}
-	return b, nil
+	// JoinPath keeps a query on the gateway URL and copes with a trailing slash.
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.gateway.JoinPath(cmd).String(), bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("new %s request: %w", cmd, err)
+	}
+	ts := strconv.FormatInt(c.now().Unix(), 10)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", userAgent)
+	req.Header.Set("X-NtApi-PublicKey", c.publicKey)
+	req.Header.Set("X-NtApi-Timestamp", ts)
+	req.Header.Set("X-NtApi-Sig", c.sign(body, ts))
+
+	resp, err := c.httpc.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", cmd, hardening.StripURL(err))
+	}
+	raw, err := hardening.ReadBody(resp.Body, maxResponseBytes)
+	if resp.StatusCode != http.StatusOK {
+		// The status alone classifies the answer, even when the body is cut off
+		// or oversized; a readable body only adds the gateway's reason.
+		he := &HTTPError{Cmd: cmd, Status: resp.StatusCode}
+		if err == nil {
+			c.logResponse(cmd, resp.StatusCode, raw)
+			he.Message = c.scrubText(gatewayMessage(raw))
+		}
+		return nil, he
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", cmd, err)
+	}
+	c.logResponse(cmd, resp.StatusCode, raw)
+	if err := c.bodyError(raw); err != nil {
+		return nil, fmt.Errorf("%s: %w", cmd, err)
+	}
+	return raw, nil
 }
 
-type authParams struct {
-	Login        string      `json:"login"`
-	Password     string      `json:"password"`
-	ViewOnlyMode bool        `json:"viewOnlyMode"`
-	RememberMe   int         `json:"rememberMe"`
-	GetAccounts  bool        `json:"getAccounts"`
-	UserID       userIDParam `json:"userId,omitempty"`
+// gatewayStatus is the failure envelope the gateway may put on any answer:
+// business errors arrive with HTTP 200 and an error text in the body.
+type gatewayStatus struct {
+	Error   lenientString `json:"error"`
+	ErrMsg  lenientString `json:"errMsg"`
+	Code    flexFloat     `json:"code"`
+	Success *bool         `json:"success"`
 }
 
-type positionsParams struct {
-	RequestedUserID userIDParam `json:"requestedUserId,omitempty"`
+func (g gatewayStatus) message() string { return firstNonEmpty(string(g.Error), string(g.ErrMsg)) }
+
+func (g gatewayStatus) code() int {
+	if g.Code.ok() {
+		return int(g.Code.V)
+	}
+	return 0
+}
+
+// gatewayMessage extracts the gateway's error text from a failure body, kept
+// only when it is plain words.
+func gatewayMessage(raw []byte) string {
+	var g gatewayStatus
+	if json.Unmarshal(raw, &g) != nil {
+		return ""
+	}
+	return safeMessage(g.message())
+}
+
+// bodyError rejects an HTTP 200 answer that reports a failure — an error text
+// at the top level or inside "result", or success:false — so data sitting next
+// to it (an empty list, a zero total, a price) is never published as fresh and
+// the caller keeps its last good values. A body that is not a JSON object is
+// left to the command's parser.
+func (c *Client) bodyError(raw []byte) error {
+	var top struct {
+		gatewayStatus
+		Result json.RawMessage `json:"result"`
+	}
+	if json.Unmarshal(raw, &top) != nil {
+		return nil
+	}
+	var inner gatewayStatus
+	if len(top.Result) > 0 && json.Unmarshal(top.Result, &inner) != nil {
+		inner = gatewayStatus{} // result is not an object (a list, a scalar): nothing to inspect
+	}
+	for _, g := range []gatewayStatus{top.gatewayStatus, inner} {
+		if msg := g.message(); msg != "" {
+			return &APIError{Code: g.code(), Message: c.scrubText(safeMessage(msg))}
+		}
+	}
+	if top.Success != nil && !*top.Success {
+		return &APIError{Code: top.code(), Message: "request failed"}
+	}
+	return nil
+}
+
+// scrubText replaces the configured keys in gateway text, should the gateway
+// ever echo them back, before the text reaches an error or the journal.
+func (c *Client) scrubText(s string) string {
+	if s == "" {
+		return s
+	}
+	return strings.NewReplacer(c.publicKey, "[redacted]", string(c.privateKey), "[redacted]").Replace(s)
+}
+
+// scrubbedError is an error whose text had a key removed. It still unwraps to
+// the original, so errors.Is/As keep working.
+type scrubbedError struct {
+	err error
+	msg string
+}
+
+func (e *scrubbedError) Error() string { return e.msg }
+func (e *scrubbedError) Unwrap() error { return e.err }
+
+// scrub makes sure no error leaving the client carries a key in its text,
+// whichever path (gateway envelope, a quote's own error, …) produced it.
+func (c *Client) scrub(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if clean := c.scrubText(msg); clean != msg {
+		return &scrubbedError{err: err, msg: clean}
+	}
+	return err
+}
+
+// logResponse writes the debug trace of one response: its size, or — only on
+// explicit opt-in — its redacted body.
+func (c *Client) logResponse(cmd string, status int, body []byte) {
+	if !c.logBodies {
+		c.log.Debug("freedom response", "cmd", cmd, "http", status, "bytes", len(body))
+		return
+	}
+	c.log.Debug("freedom response", "cmd", cmd, "http", status, "body", redactBody(body))
+}
+
+// Portfolio reads the account positions, cash balances and the broker's total
+// via getUserPositions. The key pair identifies the account, so no user id is
+// sent.
+func (c *Client) Portfolio(ctx context.Context) (model.Portfolio, error) {
+	raw, err := c.call(ctx, cmdPositions, nil)
+	if err != nil {
+		return model.Portfolio{}, c.scrub(err)
+	}
+	p, err := parseUserPositions(raw)
+	return p, c.scrub(err)
 }
 
 type reviewsPage struct {
@@ -216,298 +355,75 @@ type reviewsParams struct {
 	Page     reviewsPage `json:"page"`
 }
 
-type quoteParams struct {
-	Ticker string `json:"ticker"`
-	Sup    bool   `json:"sup"`
-}
-
-// call sends cmd with the given SID (empty for the login itself) and returns
-// the response body. A non-200 status is an *HTTPError.
-func (c *Client) call(ctx context.Context, cmd, sid string, params any) (json.RawMessage, error) {
-	jb, err := json.Marshal(request{Cmd: cmd, SID: sid, Params: params})
-	if err != nil {
-		return nil, fmt.Errorf("marshal %s payload: %w", cmd, err)
-	}
-	form := url.Values{"q": {string(jb)}}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL, strings.NewReader(form.Encode()))
-	if err != nil {
-		return nil, fmt.Errorf("new %s request: %w", cmd, err)
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-	req.Header.Set("Accept", "application/json, text/plain, */*")
-	req.Header.Set("User-Agent", userAgent)
-
-	resp, err := c.httpc.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", cmd, hardening.StripURL(err))
-	}
-	body, err := hardening.ReadBody(resp.Body, maxResponseBytes)
-	if resp.StatusCode != http.StatusOK {
-		// The status alone classifies the answer: a 401 must trigger a re-login
-		// even when its body is cut off or oversized.
-		if err == nil {
-			c.logResponse(cmd, resp.StatusCode, body)
-		}
-		return nil, &HTTPError{Cmd: cmd, Status: resp.StatusCode}
-	}
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", cmd, err)
-	}
-	c.logResponse(cmd, resp.StatusCode, body)
-	return body, nil
-}
-
-// logResponse writes the debug trace of one response. The login answer is
-// never written; other bodies only on explicit opt-in and redacted.
-func (c *Client) logResponse(cmd string, status int, body []byte) {
-	if !c.logBodies || cmd == "authByLogin" {
-		c.log.Debug("freedom response", "cmd", cmd, "http", status, "bytes", len(body))
-		return
-	}
-	c.log.Debug("freedom response", "cmd", cmd, "http", status, "body", redactBody(body))
-}
-
-// authenticate performs authByLogin and stores the SID under a new generation.
-// A failed login clears the session, so the next call logs in again.
-func (c *Client) authenticate(ctx context.Context) error {
-	c.mu.Lock()
-	uid := c.userID
-	c.mu.Unlock()
-	raw, err := c.call(ctx, "authByLogin", "", authParams{
-		Login:        c.login,
-		Password:     c.password,
-		ViewOnlyMode: c.viewOnly,
-		RememberMe:   1,
-		GetAccounts:  false,
-		UserID:       userIDParam(uid),
-	})
-	if err == nil {
-		var sid string
-		sid, err = parseAuth(raw)
-		if err != nil {
-			err = fmt.Errorf("authByLogin: %w", err)
-		} else {
-			c.storeSession(sid, raw)
-			return nil
-		}
-	}
-	c.mu.Lock()
-	c.sid = ""
-	c.mu.Unlock()
-	return err
-}
-
-func (c *Client) storeSession(sid string, raw json.RawMessage) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.sid = sid
-	c.gen++
-	// Capture the resolved user id (for getUserPositions) when not configured.
-	if c.userID != "" {
-		return
-	}
-	var r struct {
-		UserID json.Number `json:"userId"`
-	}
-	if json.Unmarshal(raw, &r) == nil && r.UserID.String() != "" {
-		c.userID = r.UserID.String()
-	}
-}
-
-// session returns the current SID and its generation.
-func (c *Client) session() (string, uint64) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.sid, c.gen
-}
-
-// authorize logs in unless a usable session newer than staleGen already exists.
-// Only one login runs at a time; waiting for it honours ctx, and a caller whose
-// session was already replaced by a concurrent login reuses that one instead of
-// logging in again.
-func (c *Client) authorize(ctx context.Context, staleGen uint64) error {
-	select {
-	case c.authSem <- struct{}{}:
-	case <-ctx.Done():
-		return fmt.Errorf("wait for login: %w", ctx.Err())
-	}
-	defer func() { <-c.authSem }()
-
-	if sid, gen := c.session(); sid != "" && gen != staleGen {
-		return nil
-	}
-	if c.loginErr != nil && c.now().Before(c.loginRetryAt) {
-		return fmt.Errorf("login failed recently, next attempt after %s: %w",
-			c.loginRetryAt.Format(time.TimeOnly), c.loginErr)
-	}
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("login: %w", err)
-	}
-	err := c.authenticate(ctx)
-	switch {
-	case err == nil:
-		c.loginErr = nil
-	case ctx.Err() == nil:
-		// A failure of the login itself (not of this caller's deadline) is shared:
-		// the same credentials would fail again for everyone waiting.
-		c.loginErr, c.loginRetryAt = err, c.now().Add(loginRetryDelay)
-	}
-	return err
-}
-
-// rejected reports whether a call failed because of the session: an HTTP 401
-// or a body flagging logged:false / success:false.
-func rejected(raw json.RawMessage, err error) bool {
-	if err != nil {
-		var he *HTTPError
-		return errors.As(err, &he) && he.Status == http.StatusUnauthorized
-	}
-	return looksUnauthorized(raw)
-}
-
-// withSession runs cmd on an authenticated session. When the session is
-// rejected it logs in again (once, shared with concurrent callers) and retries
-// once; a second rejection is an error rather than data.
-func (c *Client) withSession(ctx context.Context, cmd string, params any) (json.RawMessage, error) {
-	sid, gen := c.session()
-	if sid == "" {
-		if err := c.authorize(ctx, gen); err != nil {
-			return nil, err
-		}
-		sid, gen = c.session()
-	}
-
-	raw, err := c.call(ctx, cmd, sid, params)
-	if !rejected(raw, err) {
-		return raw, err
-	}
-
-	if err := c.authorize(ctx, gen); err != nil {
-		return nil, fmt.Errorf("%s: session expired and re-login failed: %w", cmd, err)
-	}
-	sid, _ = c.session()
-	raw, err = c.call(ctx, cmd, sid, params)
-	if rejected(raw, err) {
-		return nil, fmt.Errorf("%s: %w", cmd, errSessionRejected)
-	}
-	return raw, err
-}
-
-// Portfolio reads the account positions and balances via getUserPositions. It
-// returns the full per-position breakdown (which view-only getOPQ omits) plus
-// cash balances, keyed to the session's user id.
-func (c *Client) Portfolio(ctx context.Context) (model.Portfolio, error) {
-	if err := c.ensureUserID(ctx); err != nil {
-		return model.Portfolio{}, err
-	}
-	c.mu.Lock()
-	uid := c.userID
-	c.mu.Unlock()
-	raw, err := c.withSession(ctx, "getUserPositions", positionsParams{RequestedUserID: userIDParam(uid)})
-	if err != nil {
-		return model.Portfolio{}, err
-	}
-	return parseUserPositions(raw)
-}
-
-// ensureUserID logs in first when no session exists yet, so the user id the
-// login reports is known before getUserPositions is scoped to it.
-func (c *Client) ensureUserID(ctx context.Context) error {
-	if sid, gen := c.session(); sid == "" {
-		return c.authorize(ctx, gen)
-	}
-	return nil
-}
-
 // News reads up to n market-review headlines via getMarketReviews.
-//
-// E2E: confirm the response container and item field names; adjust extractNews.
 func (c *Client) News(ctx context.Context, n int) ([]model.NewsItem, error) {
 	if n <= 0 {
 		n = 9
 	}
-	raw, err := c.withSession(ctx, "getMarketReviews", reviewsParams{
+	raw, err := c.call(ctx, cmdReviews, reviewsParams{
 		Category: []string{"any"},
 		Author:   []string{"any"},
 		Page:     reviewsPage{Skip: 0, Take: n},
 	})
 	if err != nil {
-		return nil, err
+		return nil, c.scrub(err)
 	}
-	return extractNews(raw, n)
+	news, err := extractNews(raw, n)
+	return news, c.scrub(err)
 }
 
-// Quotes reads a snapshot for each symbol via getSecurityInfo. Symbols are
-// fetched one at a time, each on its own deadline — the smaller of
-// perQuoteTimeout and a fair share of the time the caller has left — so a
-// stalled ticker can neither eat the whole budget nor starve the symbols queued
-// after it. The batch starts from a different symbol on every call, so a symbol
-// at the end of the list is not the one that always runs out of time. Symbols
-// that fail are omitted (the caller keeps their last known value); the call
+type quotesParams struct {
+	Tickers []string `json:"tickers"`
+}
+
+// Quotes reads a snapshot of every symbol in one getStockQuotesJson request.
+// Each ticker is requested once however it is spelled, and its quote is
+// returned under every configured spelling. The gateway drops unknown tickers
+// silently, so a symbol it does not answer — or answers without a usable price
+// — is omitted (the caller keeps its last known value) and logged; the call
 // fails only when nothing resolves.
 func (c *Client) Quotes(ctx context.Context, symbols []string) (map[string]model.Instrument, error) {
-	syms := make([]string, 0, len(symbols))
-	for _, s := range symbols {
-		if s = strings.TrimSpace(s); s != "" {
-			syms = append(syms, s)
-		}
-	}
+	syms := cleanSymbols(symbols)
 	if len(syms) == 0 {
 		return nil, errors.New("no quote symbols configured")
 	}
-
-	var (
-		out     = make(map[string]model.Instrument, len(syms))
-		missing []string
-		lastErr error
-	)
-	start := int(c.quoteRound.Add(1)-1) % len(syms)
-	for i := range syms {
-		sym := syms[(start+i)%len(syms)]
-		if err := ctx.Err(); err != nil {
-			missing = append(missing, sym)
-			lastErr = err
-			continue
-		}
-		inst, err := c.quote(ctx, sym, quoteBudget(ctx, len(syms)-i))
-		if err != nil {
-			c.log.Debug("quote fetch failed", "symbol", sym, "err", err)
-			missing = append(missing, sym)
-			lastErr = err
-			continue
-		}
-		out[sym] = inst
+	raw, err := c.call(ctx, cmdQuotes, quotesParams{Tickers: requestTickers(syms)})
+	if err != nil {
+		return nil, c.scrub(err)
 	}
-
-	if len(out) == 0 {
-		return nil, fmt.Errorf("no quotes resolved for %v: %w", syms, lastErr)
+	out, missing, err := parseQuotes(raw, syms)
+	if err != nil {
+		return nil, c.scrub(err)
 	}
 	if len(missing) > 0 {
-		c.log.Info("partial quote batch", "resolved", len(out), "missing", missing, "lastErr", lastErr)
+		c.log.Info("partial quote batch", "resolved", len(out), "missing", missing)
 	}
 	return out, nil
 }
 
-// quoteBudget is the deadline for the next of remaining symbols: at most
-// perQuoteTimeout, and no more than an equal share of the caller's time left.
-func quoteBudget(ctx context.Context, remaining int) time.Duration {
-	budget := perQuoteTimeout
-	if dl, ok := ctx.Deadline(); ok && remaining > 0 {
-		if share := time.Until(dl) / time.Duration(remaining); share < budget {
-			budget = share
+// cleanSymbols trims the symbols and drops blanks and exact duplicates; case
+// variants are kept, because the caller looks each spelling up.
+func cleanSymbols(symbols []string) []string {
+	out := make([]string, 0, len(symbols))
+	for _, s := range symbols {
+		if s = strings.TrimSpace(s); s != "" && !slices.Contains(out, s) {
+			out = append(out, s)
 		}
 	}
-	return budget
+	return out
 }
 
-func (c *Client) quote(ctx context.Context, sym string, budget time.Duration) (model.Instrument, error) {
-	qctx, cancel := context.WithTimeout(ctx, budget)
-	defer cancel()
-	raw, err := c.withSession(qctx, "getSecurityInfo", quoteParams{Ticker: sym, Sup: false})
-	if err != nil {
-		return model.Instrument{}, err
+// requestTickers lists each ticker once, ignoring case, in its first spelling.
+func requestTickers(symbols []string) []string {
+	seen := make(map[string]bool, len(symbols))
+	out := make([]string, 0, len(symbols))
+	for _, s := range symbols {
+		if key := strings.ToUpper(s); !seen[key] {
+			seen[key] = true
+			out = append(out, s)
+		}
 	}
-	return parseQuote(sym, raw)
+	return out
 }
 
 // sensitiveKeys are response fields masked in debug body logs whatever their
@@ -518,7 +434,8 @@ var sensitiveKeys = map[string]bool{
 	"refreshtoken": true, "password": true, "passwd": true, "login": true, "email": true,
 	"phone": true, "userid": true, "requesteduserid": true, "clientid": true, "account": true,
 	"accountid": true, "fio": true, "firstname": true, "lastname": true, "namefull": true,
-	"secret": true, "apikey": true,
+	"secret": true, "apikey": true, "publickey": true, "privatekey": true, "key": true,
+	"accposid": true,
 }
 
 // sensitiveParts mask any key that contains them (e.g. x_session_hash,

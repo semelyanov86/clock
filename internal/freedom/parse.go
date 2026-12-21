@@ -114,50 +114,6 @@ func safeMessage(msg string) string {
 	return msg
 }
 
-type authResponse struct {
-	Success bool   `json:"success"`
-	Logged  bool   `json:"logged"`
-	SID     string `json:"SID"`
-	Error   string `json:"error"`
-	ErrMsg  string `json:"errMsg"`
-	Code    int    `json:"code"`
-}
-
-// parseAuth validates the authByLogin response and returns the SID.
-func parseAuth(raw json.RawMessage) (string, error) {
-	var r authResponse
-	if err := json.Unmarshal(raw, &r); err != nil {
-		return "", fmt.Errorf("decode auth response: %w", err)
-	}
-	if msg := firstNonEmpty(r.Error, r.ErrMsg); msg != "" || r.Code != 0 {
-		return "", apiError(msg, r.Code)
-	}
-	if r.SID == "" || (!r.Success && !r.Logged) {
-		return "", errors.New("login rejected (no SID returned)")
-	}
-	return r.SID, nil
-}
-
-// looksUnauthorized detects an expired/invalid session so the caller can
-// re-authenticate and retry. It decodes the boolean flags rather than matching
-// raw text, so it is insensitive to server JSON spacing.
-func looksUnauthorized(raw json.RawMessage) bool {
-	var r struct {
-		Logged  *bool `json:"logged"`
-		Success *bool `json:"success"`
-	}
-	if err := json.Unmarshal(raw, &r); err != nil {
-		return false
-	}
-	if r.Logged != nil && !*r.Logged {
-		return true
-	}
-	if r.Success != nil && !*r.Success {
-		return true
-	}
-	return false
-}
-
 // userPos is one holding from getUserPositions. Values are in the position's
 // own currency (curr/base_currency). The per-row currval rate is deliberately
 // not decoded: it is inconsistent across rows (see buildRates).
@@ -641,13 +597,14 @@ func asArray(v json.RawMessage) ([]json.RawMessage, bool) {
 	return arr, true
 }
 
-// secInfo maps the getSecurityInfo fields we need. Confirmed against live
-// responses (XEON.EU, VUAA.EU, EUR/RUR, …): the last trade price is `ltp`, the
-// trading currency is `base_currency`, and the day change is reported both as a
-// percentage (`pcp`) and an absolute (`chg`), with `ClosePrice` as the third
-// source. See quoteDelta for how the three are ranked. Text fields are decoded
-// leniently (lenientString), so a type change in a cosmetic field cannot zero
-// the price fields decoded alongside it.
+// secInfo maps the quote fields we need. getStockQuotesJson returns the same
+// quote object as getSecurityInfo (compared field by field on 2026-12-21).
+// Confirmed against live responses (XEON.EU, VUAA.EU, EUR/RUR, …): the last
+// trade price is `ltp`, the trading currency is `base_currency`, and the day
+// change is reported both as a percentage (`pcp`) and an absolute (`chg`), with
+// `ClosePrice` as the third source. See quoteDelta for how the three are
+// ranked. Text fields are decoded leniently (lenientString), so a type change
+// in a cosmetic field cannot zero the price fields decoded alongside it.
 type secInfo struct {
 	C            lenientString `json:"c"`
 	Name         lenientString `json:"name"`
@@ -689,40 +646,90 @@ func (s secInfo) price() (float64, bool) {
 	return 0, false
 }
 
-// parseQuote maps a getSecurityInfo response (bare or wrapped in result/info)
-// to an instrument. It fails when the document is not JSON, reports an API
-// error, or carries no finite positive price.
+// parseQuotes maps a getStockQuotesJson answer ({"result":{"q":[…]}}) to the
+// requested symbols, matched case-insensitively on each quote's ticker (`c`);
+// a ticker configured in several spellings gets the quote under each of them.
+// missing lists the symbols without a usable quote: the gateway drops unknown
+// tickers silently, and a quote without a price or with an error is skipped.
+// An API error, an unreadable document or an answer that resolves no symbol at
+// all — the gateway may return an empty list right after a market-data restart
+// — is an error, so the caller keeps its last values instead of blanking them.
+func parseQuotes(raw json.RawMessage, symbols []string) (map[string]model.Instrument, []string, error) {
+	var r struct {
+		Result struct {
+			Q []json.RawMessage `json:"q"`
+		} `json:"result"`
+		Error  lenientString `json:"error"`
+		ErrMsg lenientString `json:"errMsg"`
+	}
+	if err := json.Unmarshal(raw, &r); err != nil {
+		return nil, nil, fmt.Errorf("decode %s: %w", cmdQuotes, err)
+	}
+	if msg := firstNonEmpty(string(r.Error), string(r.ErrMsg)); msg != "" {
+		return nil, nil, fmt.Errorf("%s: %w", cmdQuotes, apiError(msg, 0))
+	}
+
+	want := make(map[string][]string, len(symbols)) // upper-cased ticker → configured spellings
+	for _, s := range symbols {
+		key := strings.ToUpper(s)
+		want[key] = append(want[key], s)
+	}
+	out := make(map[string]model.Instrument, len(symbols))
+	var problems []error
+	for _, el := range r.Result.Q {
+		var id struct {
+			C lenientString `json:"c"`
+		}
+		if json.Unmarshal(el, &id) != nil {
+			continue // not an object: nothing to match it to
+		}
+		spellings := want[strings.ToUpper(string(id.C))]
+		if len(spellings) == 0 {
+			continue // not one of ours
+		}
+		if _, dup := out[spellings[0]]; dup {
+			continue
+		}
+		for _, sym := range spellings {
+			inst, err := parseQuote(sym, el)
+			if err != nil {
+				problems = append(problems, err)
+				break // the same object fails the same way for every spelling
+			}
+			out[sym] = inst
+		}
+	}
+
+	var missing []string
+	for _, s := range symbols {
+		if _, ok := out[s]; !ok {
+			missing = append(missing, s)
+		}
+	}
+	if len(out) == 0 {
+		err := fmt.Errorf("%s: no quotes resolved for %v (%d returned)", cmdQuotes, symbols, len(r.Result.Q))
+		if len(problems) > 0 {
+			err = fmt.Errorf("%w: %w", err, errors.Join(problems...))
+		}
+		return nil, missing, err
+	}
+	return out, missing, nil
+}
+
+// parseQuote maps one quote object to an instrument. It fails when the object
+// is not JSON, reports an API error, or carries no finite positive price.
 func parseQuote(symbol string, raw json.RawMessage) (model.Instrument, error) {
-	var wrap struct {
-		secInfo
-		Result *secInfo `json:"result"`
-		Info   *secInfo `json:"info"`
+	var s secInfo
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return model.Instrument{}, fmt.Errorf("decode quote %s: %w", symbol, err)
 	}
-	if err := json.Unmarshal(raw, &wrap); err != nil {
-		return model.Instrument{}, fmt.Errorf("decode getSecurityInfo %s: %w", symbol, err)
+	// A price sitting next to an error is never published as fresh.
+	if msg := firstNonEmpty(string(s.Error), string(s.ErrMsg)); msg != "" {
+		return model.Instrument{}, fmt.Errorf("quote %s: %w", symbol, apiError(msg, 0))
 	}
-	// An error in any block — top level, result or info — rejects the quote, so
-	// a price sitting next to an error is never published as fresh.
-	for _, blk := range []*secInfo{&wrap.secInfo, wrap.Result, wrap.Info} {
-		if blk == nil {
-			continue
-		}
-		if msg := firstNonEmpty(string(blk.Error), string(blk.ErrMsg)); msg != "" {
-			return model.Instrument{}, fmt.Errorf("getSecurityInfo %s: %w", symbol, apiError(msg, 0))
-		}
-	}
-	s := wrap.secInfo
 	last, ok := s.price()
-	for _, inner := range []*secInfo{wrap.Result, wrap.Info} {
-		if ok || inner == nil {
-			continue
-		}
-		if v, found := inner.price(); found {
-			s, last, ok = *inner, v, true
-		}
-	}
 	if !ok {
-		return model.Instrument{}, fmt.Errorf("getSecurityInfo %s: no valid last price", symbol)
+		return model.Instrument{}, fmt.Errorf("quote %s: no valid last price", symbol)
 	}
 
 	return model.Instrument{
@@ -734,7 +741,7 @@ func parseQuote(symbol string, raw json.RawMessage) (model.Instrument, error) {
 	}, nil
 }
 
-// quoteDelta picks the day change out of the three numbers getSecurityInfo
+// quoteDelta picks the day change out of the three numbers a quote
 // reports, in order of how much they can be trusted (verified against live
 // responses on 2026-08-16):
 //

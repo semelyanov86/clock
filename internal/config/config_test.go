@@ -1,6 +1,7 @@
 package config
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -43,8 +44,8 @@ func TestLoadValidDefaults(t *testing.T) {
 	if c.Intervals.Antigravity <= 0 {
 		t.Errorf("Antigravity interval not defaulted: %v", c.Intervals.Antigravity)
 	}
-	if c.Freedom.ViewOnly {
-		t.Error("FREEDOM_VIEW_ONLY default must stay false (positions need a full session)")
+	if len(c.Obsolete) != 0 {
+		t.Errorf("Obsolete = %v in a clean env", c.Obsolete)
 	}
 	if c.Claude.CredentialsPath != "" {
 		t.Errorf("CredentialsPath without HOME = %q, want empty", c.Claude.CredentialsPath)
@@ -56,7 +57,8 @@ func TestLoadValidDefaults(t *testing.T) {
 func TestLoadIgnoresProcessEnvironment(t *testing.T) {
 	t.Setenv("CODEX_USAGE_ENABLED", "true")
 	t.Setenv("BRIGHTNESS_SCHEDULE", "09:00=9")
-	t.Setenv("FREEDOM_LOGIN", "someone")
+	t.Setenv("TRADENET_PUBLIC_KEY", "pub")
+	t.Setenv("TRADENET_PRIVATE_KEY", "priv")
 	c, err := load(envMap{})
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -450,14 +452,50 @@ func TestParseBrightnessSchedule(t *testing.T) {
 
 func TestLoadCredentialsDetected(t *testing.T) {
 	t.Parallel()
-	c, err := load(envMap{"FREEDOM_LOGIN": "user@example.com", "FREEDOM_PASSWORD": "secret", "FAVQS_API_TOKEN": "tok"})
+	c, err := load(envMap{"TRADENET_PUBLIC_KEY": " pub ", "TRADENET_PRIVATE_KEY": "priv", "FAVQS_API_TOKEN": "tok"})
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if !c.HasFreedom() {
-		t.Error("HasFreedom should be true")
+	if !c.HasFreedom() || c.Freedom.PublicKey != "pub" || c.Freedom.PrivateKey != "priv" {
+		t.Errorf("HasFreedom = %v, keys = %q/%q", c.HasFreedom(), c.Freedom.PublicKey, c.Freedom.PrivateKey)
 	}
 	if !c.HasFavqs() {
 		t.Error("HasFavqs should be true")
+	}
+}
+
+// TestLoadRejectsALoneTradernetKey: one key cannot sign a request, so a
+// half-configured pair is an error rather than silently disabled pages.
+func TestLoadRejectsALoneTradernetKey(t *testing.T) {
+	t.Parallel()
+	for _, env := range []envMap{
+		{"TRADENET_PUBLIC_KEY": "pub"},
+		{"TRADENET_PRIVATE_KEY": "priv"},
+		{"TRADENET_PUBLIC_KEY": "pub", "TRADENET_PRIVATE_KEY": "  "},
+	} {
+		_, err := load(env)
+		if err == nil || !strings.Contains(err.Error(), "must be set together") {
+			t.Errorf("load(%v) err = %v, want a pairing error", env, err)
+		}
+		if err != nil && (strings.Contains(err.Error(), "pub") || strings.Contains(err.Error(), "priv")) {
+			t.Errorf("error leaks a key value: %v", err)
+		}
+	}
+}
+
+// TestLoadReportsObsoleteLoginVariables: the retired login/password variables
+// no longer enable anything and are listed — even when set to an empty value —
+// so they get removed from the environment files.
+func TestLoadReportsObsoleteLoginVariables(t *testing.T) {
+	t.Parallel()
+	c, err := load(envMap{"FREEDOM_LOGIN": "user@example.com", "FREEDOM_PASSWORD": "secret", "FREEDOM_VIEW_ONLY": "false", "FREEDOM_USER_ID": ""})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.HasFreedom() {
+		t.Error("login and password must no longer enable Freedom24")
+	}
+	if want := []string{"FREEDOM_LOGIN", "FREEDOM_PASSWORD", "FREEDOM_USER_ID", "FREEDOM_VIEW_ONLY"}; !slices.Equal(c.Obsolete, want) {
+		t.Errorf("Obsolete = %v, want %v", c.Obsolete, want)
 	}
 }

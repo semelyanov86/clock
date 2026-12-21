@@ -347,10 +347,39 @@ func TestServeStopsOnCancelledContext(t *testing.T) {
 	}
 }
 
+// TestRunWarnsAboutObsoleteFreedomVariables: a leftover login/password
+// configuration is named in the startup log, without its values, and does not
+// stop the service.
+func TestRunWarnsAboutObsoleteFreedomVariables(t *testing.T) {
+	t.Parallel()
+	out := filepath.Join(t.TempDir(), "preview.jpg")
+	env := testEnv(t, nil, map[string]string{
+		"FREEDOM_LOGIN": "login-marker@example.test", "FREEDOM_PASSWORD": "password-marker", "FREEDOM_USER_ID": "",
+	})
+	code, log := runCLI(t, env, "--once", "--fake", "--frame", "0", "--out", out)
+	if code != exitOK {
+		t.Fatalf("exit = %d: %s", code, log)
+	}
+	if !strings.Contains(log, "obsolete variables") ||
+		!strings.Contains(log, "FREEDOM_LOGIN FREEDOM_PASSWORD FREEDOM_USER_ID") {
+		t.Errorf("no obsolete-variable warning naming all three: %s", log)
+	}
+	for _, secret := range []string{"login-marker", "password-marker"} {
+		if strings.Contains(log, secret) {
+			t.Errorf("log leaks %q: %s", secret, log)
+		}
+	}
+
+	_, clean := runCLI(t, testEnv(t, nil, nil), "--once", "--fake", "--frame", "0", "--out", out)
+	if strings.Contains(clean, "obsolete variables") {
+		t.Errorf("warning without obsolete variables: %s", clean)
+	}
+}
+
 func TestWireRespectsOptIns(t *testing.T) {
 	t.Parallel()
 	cfg, err := config.LoadFrom(testEnv(t, nil, map[string]string{
-		"FREEDOM_LOGIN": "user", "FREEDOM_PASSWORD": "pw",
+		"TRADENET_PUBLIC_KEY": "pub-marker", "TRADENET_PRIVATE_KEY": "priv-marker",
 		"CLAUDE_USAGE_ENABLED": "true", "CODEX_USAGE_ENABLED": "true", "ANTIGRAVITY_USAGE_ENABLED": "true",
 	}))
 	if err != nil {
@@ -362,8 +391,13 @@ func TestWireRespectsOptIns(t *testing.T) {
 		deps.Codex == nil || deps.Antigravity == nil || deps.Weather == nil || deps.QuoteText == nil {
 		t.Errorf("deps not wired: %+v", deps)
 	}
-	if !strings.Contains(log.String(), "full session") || strings.Contains(log.String(), "pw") {
-		t.Errorf("session mode not reported or secret leaked: %s", log.String())
+	if !strings.Contains(log.String(), "API key pair") {
+		t.Errorf("Freedom24 auth mode not reported: %s", log.String())
+	}
+	for _, secret := range []string{"pub-marker", "priv-marker"} {
+		if strings.Contains(log.String(), secret) {
+			t.Errorf("log leaks %q: %s", secret, log.String())
+		}
 	}
 
 	bare, err := config.LoadFrom(testEnv(t, nil, nil))

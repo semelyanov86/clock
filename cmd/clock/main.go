@@ -170,6 +170,10 @@ func run(ctx context.Context, args []string, lookup config.LookupFunc, stdout, s
 		return exitFail
 	}
 	log := newLogger(cfg.LogLevel, stdout)
+	if len(cfg.Obsolete) > 0 {
+		log.Warn("obsolete variables are set and ignored (Freedom24 now signs requests with TRADENET_PUBLIC_KEY/TRADENET_PRIVATE_KEY); remove them",
+			"vars", cfg.Obsolete)
+	}
 
 	switch {
 	case opt.refreshToken:
@@ -243,20 +247,19 @@ func wire(cfg config.Config, log *slog.Logger, rnd *render.Renderer) app.Deps {
 	}
 
 	if !cfg.HasFreedom() {
-		log.Warn("Freedom24 credentials not set; portfolio, news and market quotes disabled")
+		log.Warn("Tradernet API keys not set (TRADENET_PUBLIC_KEY/TRADENET_PRIVATE_KEY); portfolio, news and market quotes disabled")
 		return deps
 	}
-	if cfg.Freedom.ViewOnly {
-		log.Warn("Freedom24 view-only session: Tradernet hides positions and reports a partial total in this mode")
-	} else {
-		log.Info("Freedom24 full session (FREEDOM_VIEW_ONLY=false): needed for positions; the service only sends read commands")
-	}
-	fr, err := freedom.New(cfg.Freedom.Login, cfg.Freedom.Password, cfg.Freedom.UserID, cfg.Freedom.APIURL,
-		30*time.Second, log, freedom.WithBodyLogging(cfg.Freedom.LogBodies), freedom.WithViewOnly(cfg.Freedom.ViewOnly))
+	fr, err := freedom.New(cfg.Freedom.PublicKey, cfg.Freedom.PrivateKey,
+		freedom.WithAPIURL(cfg.Freedom.APIURL),
+		freedom.WithTimeout(30*time.Second),
+		freedom.WithLogger(log),
+		freedom.WithBodyLogging(cfg.Freedom.LogBodies))
 	if err != nil {
 		log.Error("init freedom", "err", err)
 		return deps
 	}
+	log.Info("Freedom24 via Tradernet API v3, requests signed with the API key pair; the service only sends read commands")
 	deps.Portfolio = fr
 	deps.News = fr
 	deps.Quotes = fr

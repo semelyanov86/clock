@@ -379,36 +379,17 @@ Go 1.25.12 (содержит security-fixes стандартной библио�
 - **Freedom24 / Tradernet API** — REST/WebSocket/FIX. Доки:
   https://freedom24.com/tradernet-api . Есть Python SDK и community PHP SDK
   (`MasyaSmv/freedom-broker-api`).
-  - **Сессия только читает, НИКОГДА не торгует.** Код шлёт исключительно read-команды
-    (`getUserPositions`, `getSecurityInfo`, `getMarketReviews`) и не отправляет торговых
-    приказов. Режим авторизации управляется `FREEDOM_VIEW_ONLY` (опция `WithViewOnly`).
-    > **РЕШЕНО на E2E (2026-06-07): по умолчанию `FREEDOM_VIEW_ONLY=false` (полная сессия).**
-    > В режиме `viewOnlyMode:true` Tradernet **скрывает детализацию портфеля** —
-    > `getUserPositions`/`getOPQ` возвращают пустой `pos[]`, а агрегат (`portfolioValue`/
-    > `Stotal` ≈ €1230) — это НЕ настоящий баланс (реальный ≈ €11 760). Позиции и верный
-    > тотал приходят только в полной сессии. Согласовано с пользователем: показывать
-    > позиции важнее, безопасность обеспечена тем, что сервис не торгует.
-    Пример запроса:
-
-    ```json
-    {
-      "cmd": "authByLogin",
-      "params": {
-        "login": "user@example.com",
-        "password": "***",
-        "viewOnlyMode": false,
-        "rememberMe": 1,
-        "getAccounts": false,
-        "userId": 1234
-      }
-    }
-    ```
-
-    Поток: при `getAccounts: true` приходит список аккаунтов → выбираем нужный `userId`
-    → повторный `authByLogin` с этим `userId` и `getAccounts: false`. `rememberMe: 1`
-    держит сессию ~2 недели.
-  - **Альтернатива по ключам:** раздел «Ключ API» в Tradernet (public/private ключи,
-    напр. `FREEDOM_PUBLIC_KEY` / `FREEDOM_PRIVATE_KEY`).
+  - **Только читает, НИКОГДА не торгует.** Код шлёт исключительно read-команды
+    (`getUserPositions`, `getStockQuotesJson`, `getMarketReviews`) и не отправляет торговых
+    приказов.
+  - **Авторизация — ТОЛЬКО официальная пара ключей API (РЕШЕНО 2026-12-21, по требованию
+    пользователя):** `TRADENET_PUBLIC_KEY` + `TRADENET_PRIVATE_KEY` (ключи генерируются в
+    Freedom24 → tradernet-api → «API key»). Логина/пароля/сессии/`viewOnlyMode` больше нет —
+    `authByLogin`, SID, cookie-jar, повторный логин, `FREEDOM_LOGIN`/`FREEDOM_PASSWORD`/
+    `FREEDOM_USER_ID`/`FREEDOM_VIEW_ONLY` удалены (если старые переменные ещё заданы, даже
+    пустыми, — сервис лишь предупреждает при старте, `config.Obsolete`). Ключ даёт полный доступ к портфелю
+    (позиции и верный `net_assets` приходят — проблема view-only-сессии ушла сама).
+    Схема подписи — в разделе «Freedom24 / Tradernet — схема» ниже.
   - **Секреты в репозиторий не коммитить** — только `.env` / переменные окружения.
 - **Погода** — либо нативная погода Times Frame (настраивается в приложении Divoom и
   читается нативными disp), либо внешний провайдер (OpenWeather/Open-Meteo) при рендере
@@ -452,7 +433,7 @@ Go 1.25.12 (содержит security-fixes стандартной библио�
 │   ├── divoom/               # LAN-клиент устройства: JSON (/divoom_api) + multipart (create/replace)
 │   ├── weather/              # Open-Meteo (без ключа)
 │   ├── favqs/                # favqs.com (цитаты, англ.)
-│   ├── freedom/              # Tradernet сессия: authByLogin→SID; getUserPositions, getMarketReviews, getSecurityInfo
+│   ├── freedom/              # Tradernet API v3, запросы подписаны ключом API: getUserPositions, getStockQuotesJson, getMarketReviews
 │   ├── claudeusage/          # лимиты Claude (/usage): OAuth-токен → unified rate-limit заголовки
 │   ├── codexusage/           # лимиты Codex: codex app-server → account/rateLimits/read
 │   ├── antigravityusage/     # лимиты Gemini: agy --prompt /usage --output-format json
@@ -536,21 +517,35 @@ curl -s -X POST http://192.168.178.45:9000/divoom_api \
   `cycleIndex(frame, …)`), без animated WebP.
 - **Динамика везде:** ▲ зелёный рост / ▼ красный падёж.
 
-**Freedom24 / Tradernet — схема, ВЫВЕРЕННАЯ вживую (E2E 2026-06-07):**
-- Транспорт: HTTPS POST, поле формы `q = JSON.stringify({cmd, SID, params})`. Gateway —
-  `https://tradernet.com/api`. **Gateway за Cloudflare:** дефолтный Go `User-Agent` → HTTP 403.
-  Клиент ОБЯЗАТЕЛЬНО шлёт браузерный `User-Agent` + `Accept` (иначе всё отбивается 403).
+**Freedom24 / Tradernet — схема, ВЫВЕРЕННАЯ вживую (E2E 2026-06-07, переход на ключ API 2026-12-21):**
+- **Транспорт — Tradernet API v3, подпись ключом** (доки `freedom24.com/tradernet-api/auth-api`,
+  официальный `tradernet-sdk` 2.2.0 `Core.authorized_request`): `POST {FREEDOM_API_URL}/{cmd}`
+  (дефолт `https://tradernet.com/api`), тело = параметры команды в JSON (`{}` если их нет),
+  `Content-Type: application/json`, заголовки `X-NtApi-PublicKey`, `X-NtApi-Timestamp` (Unix-сек),
+  `X-NtApi-Sig` = `hex(HMAC-SHA256(private, body + timestamp))`. Приватный ключ в сеть/логи не уходит.
+  Проверено вживую 2026-12-21: неверная подпись → **HTTP 403** `Invalid signature provided`,
+  timestamp −120 с → **HTTP 406** `Request is outdated` (подписывать каждый запрос заново; ретраи
+  тоже), повтор того же timestamp **принимается** (нонса нет → параллельные фетчеры не
+  синхронизируем). Ошибки шлюза: `{"error":"…","code":null}` + HTTP-статус; `freedom.HTTPError`
+  несёт текст причины, если это простые слова (`safeMessage`). Ретраев нет — следующий тик фетчера.
+  HTTP 200 с `error`/`errMsg` (в корне или в `result`) или `success:false` — тоже ошибка
+  (`Client.bodyError`), данные рядом с ней не публикуются. Ключи, если шлюз их процитирует,
+  вырезаются из текста любой ошибки клиента (`Client.scrub`, `errors.Is/As` работают).
+  Команда присоединяется к пути шлюза через `url.JoinPath` (query в `FREEDOM_API_URL` сохраняется).
+  ⚠️ `getNews` из SDK отвечает **404 `Command not found`** — устарел, не использовать.
+- **Gateway за Cloudflare:** раньше дефолтный Go `User-Agent` → HTTP 403 (на v3 локально уже
+  проходит, но браузерный UA оставлен — проверен в проде).
   ⚠️ **Только IPv4 (2026-10-25).** С 2026-10-02 Cloudflare отбивает 403 **IPv6-адрес Contabo**
   (`2a02:c207:…`), а IPv4 `79.143.176.198` пропускает (проверено `curl -4`/`-6` с сервера). Go
   предпочитает IPv6, поэтому почти все запросы (портфель, новости, котировки) три недели падали,
   изредка проскакивая по IPv4. Клиент дозванивается через `tcp4` (`freedom.ipv4Transport`).
   Котировки, не пришедшие в частичной пачке, держат последнее значение (`App.lastQuotes`) — раньше
   строка пропадала (так исчез юань 24.10).
-- `authByLogin` (`viewOnlyMode` из `FREEDOM_VIEW_ONLY`, `rememberMe:1`) → `{"success":true,
-  "logged":true,"SID":"…","userId":…}`; **SID в `q` каждого запроса** (cookie-jar тоже держим).
-  `userId` из ответа захватывается для `requestedUserId`. Ошибки: `{"error"/"errMsg":…,"code":N}`.
-- **Портфель — `getUserPositions`** (`params:{requestedUserId}`), НЕ getOPQ (getOPQ в view-only
-  отдаёт пустой `pos[]`). Корень: `pos[]`, `acc[]` (кэш), `money_detailed`, `net_assets`, `totals`.
+- **Портфель — `getUserPositions`** (тело `{}`: аккаунт определяет ключ, `requestedUserId` не нужен).
+  В публичных доках команды нет, но по ключу она отвечает (2026-12-21) и ответ тот же, что в старой
+  сессии. Документированный `getPositionJson` отдаёт лишь `result.ps.{acc,pos}` — БЕЗ `net_assets`
+  и `money_detailed`, а при недоступности сервера счетов — пустые массивы вместо ошибки; поэтому
+  НЕ используем. Корень: `pos[]`, `acc[]` (кэш), `money_detailed`, `net_assets`, `totals`.
   Позиция: `i` тикер, `q` кол-во, `market_value` (в валюте позиции), `mkt_price`, `close_price`
   пред. закрытие, `bal_price_a` средняя цена покупки, **`profit_close` ОБЩИЙ P&L**,
   **`open_bal`** (=0 → бесплатная бонусная акция, отфильтровываем), `curr`/`base_currency`, `currval`.
@@ -562,8 +557,12 @@ curl -s -X POST http://192.168.178.45:9000/divoom_api \
   ⚠️ **«Динамика» позиции = ОБЩИЙ P&L** (`profit_close`/`open_bal`), НЕ дневное изменение: держим
   низколиквидные ETF (4GLD/IQQ0), которые маркируются по вчерашнему закрытию → `mkt_price==close_price`
   → дневная дельта = ложный 0. Тотал-дельта = сумма `profit_close` в EUR. (Согласовано, E2E 2026-07-01.)
-  ⚠️ только в полной сессии (см. `FREEDOM_VIEW_ONLY` выше).
-- `getSecurityInfo` (котировки, **без авторизации**): цена = `ltp`, валюта = `base_currency`.
+- **Котировки — `getStockQuotesJson`** (документирован, `{"tickers":[…]}`) — **один запрос на все
+  тикеры** (до 2026-12-21 было 8 последовательных `getSecurityInfo` с бюджетом времени на тикер).
+  Ответ `result.q[]` — тот же объект котировки, что у `getSecurityInfo` (сверено по полям).
+  Сопоставление по `c` без учёта регистра; неизвестные тикеры шлюз **молча выбрасывает** → лог
+  `partial quote batch` + последнее значение; пустой `q[]` (бывает после рестарта сервера котировок)
+  = ошибка, а не пустые карточки. Цена = `ltp`, валюта = `x_curr`/`base_currency`.
   ⚠️ **Дельта — из `pcp` (перевыверено вживую 2026-08-16, правило 07.06 было ошибочным).**
   `ClosePrice` врёт двумя способами: у валютных пар он **из 2023 года** (у `EUR/RUR` лежало 80.1
   при живых 97.70 → на экране был фейковый ▲+22 %), а у биржевых бумаг после закрытия сессии
@@ -573,9 +572,6 @@ curl -s -X POST http://192.168.178.45:9000/divoom_api \
   Порядок в `freedom.quoteDelta`: `pcp` → `ltp−ClosePrice` → `chg`.
   Символы: рубль = **RUR** (`EUR/RUR` и т.п.), Brent-прокси = **`BRNT.EU`** (прямого бенчмарка нет;
   поиск тикеров — команда `tickerFinder`).
-  Батч котировок устойчив к зависанию одного тикера: у каждого символа свой дедлайн
-  (`perQuoteTimeout` 6 с), частичный результат отдаётся (лог `partial quote batch`), а
-  «no quotes resolved» теперь несёт причину (`%w`).
 - `getMarketReviews` (новости) → `list[]` с `title`/`date`. favqs + Open-Meteo — ок.
 
 **Запуск:**
@@ -596,7 +592,7 @@ curl -s -X POST http://192.168.178.45:9000/divoom_api \
   (для E2E), и даже тогда чувствительные ключи в любом написании (`accountId`/`account_id`,
   `accessToken`, `session_id`, …, плюс подстроки token/secret/session/login/account) заменяются
   на `[redacted]`, строки вне белого списка (тикер, валюта, дата, заголовок) — на `[text]`,
-  тело режется до 500 байт; `authByLogin` не логируется никогда, не-JSON — только размер.
+  тело режется до 500 байт; ключи API не логируются никогда, не-JSON — только размер.
   Тексты ошибок брокера (`freedom.APIError`) попадают в ошибку лишь если это простые слова
   (`safeMessage`), иначе `[message withheld]`.
 - **Внешние URL** (`FREEDOM_API_URL`, `CLAUDE_API_URL`, `CLAUDE_OAUTH_TOKEN_URL`) — только
@@ -695,7 +691,8 @@ Claude Code из `~/.claude/.credentials.json` и шлёт микро-`messages`
 - [x] Дизайн циферблата согласован (гибрид) и отрендерен (превью проверены).
 - [x] Интеграция Freedom24 — **выверена вживую (E2E 2026-06-07):** WAF-фикс (браузерный UA),
       `getUserPositions` вместо getOPQ, дельта из `ltp−ClosePrice`, символы RUR/`BRNT.EU`,
-      фильтр бонусных акций (`open_bal=0`), полная сессия (`FREEDOM_VIEW_ONLY=false`).
+      фильтр бонусных акций (`open_bal=0`). **С 2026-12-21 — только ключ API** (Tradernet API v3,
+      подпись HMAC), логин/пароль удалены; котировки одним `getStockQuotesJson`.
 - [x] Интеграция погоды (Open-Meteo) + favqs (цитаты) + unit-тесты (httptest, `-race`).
 - [x] Рендер/пуш циферблата реализованы (multipart 1-в-1 по firmware, тесты).
 - [x] **E2E данных:** все 4 страницы отрендерены на реальных данных (`live_*.jpg`), баланс

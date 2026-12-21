@@ -38,6 +38,10 @@ type Config struct {
 	// recovery that may have left the screen off). CLOCK_STATE_DIR, else the
 	// first entry of systemd's STATE_DIRECTORY; empty disables persistence.
 	StateDir string
+	// Obsolete lists retired variables that are still set, even to an empty
+	// value. They are ignored; the service logs them so the old Freedom24
+	// login and password get removed from the environment files.
+	Obsolete []string
 }
 
 // BrightnessPoint is one scheduled brightness change: at Hour:Min (in CLOCK_TZ)
@@ -90,21 +94,17 @@ type Device struct {
 	ClockFont  int // device font id for the native disp 4 clock layer
 }
 
-// Freedom holds Tradernet session credentials and the instrument symbols.
+// Freedom holds the Tradernet API key pair and the instrument symbols. Every
+// request to the Tradernet API v3 is signed with the key pair; there is no
+// login, password or session.
 type Freedom struct {
-	APIURL      string
-	Login       string
-	Password    string
-	UserID      string
+	APIURL      string // API v3 gateway; the command name is appended to it
+	PublicKey   string
+	PrivateKey  string
 	ETFSymbols  []string
 	BrentSymbol string
 	FXSymbols   []string
-	LogBodies   bool // when true, debug-log redacted response bodies (never authByLogin) for E2E
-	// ViewOnly authenticates in view-only mode (cannot trade). The service
-	// default is false (a full session): Tradernet withholds the per-position
-	// portfolio breakdown and the real total from a view-only session. The
-	// service itself only ever sends read commands.
-	ViewOnly bool
+	LogBodies   bool // when true, debug-log redacted response bodies for E2E
 }
 
 // Favqs holds the favqs.com API token.
@@ -171,8 +171,8 @@ type Intervals struct {
 	Antigravity time.Duration
 }
 
-// HasFreedom reports whether Freedom24 credentials are present.
-func (c Config) HasFreedom() bool { return c.Freedom.Login != "" && c.Freedom.Password != "" }
+// HasFreedom reports whether the Tradernet API key pair is present.
+func (c Config) HasFreedom() bool { return c.Freedom.PublicKey != "" && c.Freedom.PrivateKey != "" }
 
 // HasFavqs reports whether a favqs token is present.
 func (c Config) HasFavqs() bool { return c.Favqs.Token != "" }
@@ -236,14 +236,12 @@ func LoadFrom(lookup LookupFunc) (Config, error) {
 		},
 		Freedom: Freedom{
 			APIURL:      e.str("FREEDOM_API_URL", "https://tradernet.com/api"),
-			Login:       e.str("FREEDOM_LOGIN", ""),
-			Password:    e.str("FREEDOM_PASSWORD", ""),
-			UserID:      e.str("FREEDOM_USER_ID", ""),
+			PublicKey:   e.str("TRADENET_PUBLIC_KEY", ""),
+			PrivateKey:  e.str("TRADENET_PRIVATE_KEY", ""),
 			ETFSymbols:  e.list("FREEDOM_ETF_SYMBOLS", "XEON.EU,IQQ0.EU,IBCI.EU,4GLD.EU"),
 			BrentSymbol: e.str("FREEDOM_BRENT_SYMBOL", "BRNT.EU"),
 			FXSymbols:   e.list("FREEDOM_FX_SYMBOLS", "EUR/RUR,USD/RUR,CNY/RUR"),
 			LogBodies:   getb("FREEDOM_LOG_BODIES", false),
-			ViewOnly:    getb("FREEDOM_VIEW_ONLY", false),
 		},
 		Favqs: Favqs{Token: e.str("FAVQS_API_TOKEN", "")},
 		Weather: Weather{
@@ -296,6 +294,12 @@ func LoadFrom(lookup LookupFunc) (Config, error) {
 		ClockTZ:  e.str("CLOCK_TZ", "Europe/Berlin"),
 		LogLevel: e.str("LOG_LEVEL", "info"),
 		StateDir: e.str("CLOCK_STATE_DIR", firstPath(e.str("STATE_DIRECTORY", ""))),
+	}
+	// Variables of the retired Freedom24 login/password session.
+	for _, key := range [...]string{"FREEDOM_LOGIN", "FREEDOM_PASSWORD", "FREEDOM_USER_ID", "FREEDOM_VIEW_ONLY"} {
+		if _, set := lookup(key); set {
+			c.Obsolete = append(c.Obsolete, key)
+		}
 	}
 
 	errs = append(errs, c.validate()...)
@@ -358,6 +362,10 @@ func (c Config) validate() []error {
 	if _, err := time.LoadLocation(c.Weather.TZ); err != nil {
 		errs = append(errs, fmt.Errorf("invalid WEATHER_TZ %q: %w", c.Weather.TZ, err))
 	}
+	// A lone key cannot sign anything: say so instead of silently disabling the
+	// Freedom24 pages.
+	add((c.Freedom.PublicKey == "") == (c.Freedom.PrivateKey == ""),
+		"TRADENET_PUBLIC_KEY and TRADENET_PRIVATE_KEY must be set together")
 	// Credentials travel to these endpoints, so they must be https (plain http
 	// is accepted only for a loopback test server).
 	if err := hardening.CheckExternalURL(c.Freedom.APIURL); err != nil {

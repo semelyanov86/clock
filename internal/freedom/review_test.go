@@ -1,16 +1,11 @@
 package freedom
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
-	"io"
-	"log/slog"
 	"math"
-	"net/http"
 	"strings"
 	"testing"
-	"time"
 )
 
 // TestRatesDoNotDependOnPositionOrder pins the review's D10 finding: a
@@ -138,7 +133,7 @@ func TestAPIErrorsWithholdIdentifiers(t *testing.T) {
 		})
 	}
 
-	_, err := parseAuth(json.RawMessage(`{"error":"login=user@example.test SID=TEST_MARKER","code":7}`))
+	err := apiError("login=user@example.test SID=TEST_MARKER", 7)
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) || apiErr.Code != 7 {
 		t.Fatalf("err = %v, want APIError 7", err)
@@ -177,59 +172,13 @@ func TestBodyLogMasksFreeTextAndIdentifierVariants(t *testing.T) {
 	}
 }
 
-// TestErrorsDoNotCarryTheGatewayURL pins the review's R09 finding: a transport
-// failure is reported without the endpoint URL and its query.
-func TestErrorsDoNotCarryTheGatewayURL(t *testing.T) {
-	t.Parallel()
-	c, err := New("u", "p", "", "http://127.0.0.1:1/api?key=URL-MARKER", time.Second, slog.New(slog.DiscardHandler))
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = c.authorize(t.Context(), 0)
-	if err == nil {
-		t.Fatal("authorize against a closed port succeeded")
-	}
-	// The dialled host:port may appear (it helps diagnose the tunnel); the
-	// URL's path and query must not.
-	if strings.Contains(err.Error(), "URL-MARKER") || strings.Contains(err.Error(), "/api") {
-		t.Errorf("error carries the URL: %v", err)
-	}
-}
-
-// TestUnauthorizedWithBrokenBodyStillRelogs pins the review's D13 finding: a
-// 401 is classified by its status even when its body cannot be read.
-func TestUnauthorizedWithBrokenBodyStillRelogs(t *testing.T) {
-	t.Parallel()
-	var rejected bool
-	g, srv := newScripted(t, func(w http.ResponseWriter, req gatewayReq, login int32) {
-		switch {
-		case req.Cmd == "authByLogin":
-			loginOK(w, login)
-		case !rejected:
-			rejected = true
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = io.WriteString(w, strings.Repeat(" ", maxResponseBytes+1))
-		default:
-			_, _ = io.WriteString(w, `{"reviews":[{"title":"ok"}]}`)
-		}
-	})
-	c := newTestClient(t, srv.URL)
-	news, err := c.News(t.Context(), 1)
-	if err != nil || len(news) != 1 {
-		t.Fatalf("News = %v, %v; want a re-login and the headline", news, err)
-	}
-	if n := g.logins.Load(); n != 2 {
-		t.Errorf("logins = %d, want 2", n)
-	}
-}
-
-// TestQuoteErrorInNestedBlockRejectsTheQuote pins the review's D17 finding.
-func TestQuoteErrorInNestedBlockRejectsTheQuote(t *testing.T) {
+// TestQuoteErrorRejectsTheQuote pins the review's D17 finding: a price sitting
+// next to an error is never published.
+func TestQuoteErrorRejectsTheQuote(t *testing.T) {
 	t.Parallel()
 	for name, raw := range map[string]string{
-		"top level": `{"error":"Unknown ticker","ltp":5}`,
-		"in result": `{"result":{"error":"Unknown ticker","ltp":5}}`,
-		"in info":   `{"info":{"errMsg":"Unknown ticker","ltp":5}}`,
+		"error":  `{"error":"Unknown ticker","ltp":5}`,
+		"errMsg": `{"errMsg":"Unknown ticker","ltp":5}`,
 	} {
 		if inst, err := parseQuote("X", json.RawMessage(raw)); err == nil {
 			t.Errorf("%s: want an error, got %+v", name, inst)
@@ -262,33 +211,5 @@ func TestMissingPercentIsNotAFlatDay(t *testing.T) {
 	}
 	if inst.Delta.PctMissing || inst.Delta.Pct != 0 {
 		t.Errorf("reported zero: delta = %+v, want a known 0 %%", inst.Delta)
-	}
-}
-
-// TestBodyLoggingOffWritesNoBody: with FREEDOM_LOG_BODIES off nothing of the
-// answer reaches the log, including on failures.
-func TestBodyLoggingOffWritesNoBody(t *testing.T) {
-	t.Parallel()
-	_, srv := newScripted(t, func(w http.ResponseWriter, req gatewayReq, login int32) {
-		if req.Cmd == "authByLogin" {
-			loginOK(w, login)
-			return
-		}
-		_, _ = io.WriteString(w, `{"error":"login=user@example.test SID=TEST_MARKER"}`)
-	})
-	var buf bytes.Buffer
-	log := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	c, err := New("user@example.test", "pw", "", srv.URL, 5*time.Second, log)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = c.News(t.Context(), 1)
-	if err == nil {
-		t.Fatal("News succeeded on an error answer")
-	}
-	for _, marker := range []string{"user@example.test", "TEST_MARKER"} {
-		if strings.Contains(buf.String(), marker) || strings.Contains(err.Error(), marker) {
-			t.Errorf("marker %q leaked: log=%q err=%v", marker, buf.String(), err)
-		}
 	}
 }

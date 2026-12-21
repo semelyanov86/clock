@@ -8,33 +8,6 @@ import (
 	"time"
 )
 
-func TestParseAuth(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name    string
-		in      string
-		wantSID string
-		wantErr bool
-	}{
-		{"success", `{"success":true,"logged":true,"SID":"abc123"}`, "abc123", false},
-		{"method error", `{"error":"User is not found","code":7}`, "", true},
-		{"common error", `{"errMsg":"Bad json","code":2}`, "", true},
-		{"no sid", `{"success":true,"logged":true}`, "", true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			sid, err := parseAuth(json.RawMessage(tt.in))
-			if (err != nil) != tt.wantErr {
-				t.Fatalf("err = %v, wantErr = %v", err, tt.wantErr)
-			}
-			if sid != tt.wantSID {
-				t.Errorf("sid = %q, want %q", sid, tt.wantSID)
-			}
-		})
-	}
-}
-
 func TestParseUserPositions(t *testing.T) {
 	t.Parallel()
 
@@ -180,7 +153,7 @@ func TestParseQuote(t *testing.T) {
 			wantLast: 160.58, wantCurr: "€", wantName: "Xtrackers", wantAbs: 0.06, wantPct: 0.04,
 		},
 		{
-			// Real getSecurityInfo shape: last in ltp, prev close in ClosePrice,
+			// Real quote shape: last in ltp, prev close in ClosePrice,
 			// currency in base_currency, and no pcp — the delta is computed.
 			name: "ltp vs ClosePrice", symbol: "VUAA.EU",
 			raw:      `{"c":"VUAA.EU","name":"Vanguard S&P 500","ltp":144.6,"ClosePrice":137.62,"chg":6.98,"base_currency":"USD"}`,
@@ -231,11 +204,6 @@ func TestParseQuote(t *testing.T) {
 			name: "wrong-typed name keeps the price", symbol: "XEON.EU",
 			raw:    `{"name":{"ru":"x"},"short_name":12,"ltp":149.92,"pcp":0.05,"x_curr":"EUR"}`,
 			wantOK: true, wantLast: 149.92, wantCurr: "€", wantName: "XEON.EU", wantAbs: 0.0749, wantPct: 0.05,
-		},
-		{
-			name: "wrapped in result", symbol: "IBCI.EU",
-			raw:    `{"result":{"ltp":12.5,"pcp":-1,"base_currency":"EUR"}}`,
-			wantOK: true, wantLast: 12.5, wantCurr: "€", wantName: "IBCI.EU", wantAbs: -0.1263, wantPct: -1,
 		},
 		{
 			name: "NaN price string rejected", symbol: "BAD",

@@ -163,7 +163,7 @@ func TestChildEnvDropsServiceSecrets(t *testing.T) {
 	environ := []string{
 		"HOME=/home/u", "PATH=/usr/bin", "LANG=C.UTF-8", "LC_ALL=C",
 		"XDG_CONFIG_HOME=/home/u/.config", "CODEX_HOME=/home/u/.codex",
-		"FREEDOM_PASSWORD=marker-secret", "FAVQS_API_TOKEN=marker-token",
+		"TRADENET_PRIVATE_KEY=marker-secret", "TRADENET_PUBLIC_KEY=marker-public", "FAVQS_API_TOKEN=marker-token",
 		"CLAUDE_CREDENTIALS_PATH=/x", "DIVOOM_DEVICE_HOST=10.0.0.2", "INVOCATION_ID=abc",
 		"https_proxy=http://proxy:3128", "malformed",
 	}
@@ -173,7 +173,7 @@ func TestChildEnvDropsServiceSecrets(t *testing.T) {
 			t.Errorf("ChildEnv dropped %q", want)
 		}
 	}
-	for _, leak := range []string{"marker-secret", "marker-token", "CLAUDE_CREDENTIALS_PATH", "DIVOOM_", "INVOCATION_ID", "malformed"} {
+	for _, leak := range []string{"marker-secret", "marker-public", "marker-token", "CLAUDE_CREDENTIALS_PATH", "DIVOOM_", "INVOCATION_ID", "malformed"} {
 		if strings.Contains(got, leak) {
 			t.Errorf("ChildEnv leaked %q", leak)
 		}

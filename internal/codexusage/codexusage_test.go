@@ -423,12 +423,12 @@ func TestFetchChildEnvironmentIsMinimal(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fake executable uses /bin/sh")
 	}
-	t.Setenv("FREEDOM_PASSWORD", "marker-secret")
+	t.Setenv("TRADENET_PRIVATE_KEY", "marker-secret")
 	t.Setenv("CODEX_HOME", "/tmp/codex-home-marker")
 	binary := writeFakeCodex(t, `
 read -r initialize
-if [ -n "${FREEDOM_PASSWORD:-}" ]; then
-  printf '%s\n' 'leaked FREEDOM_PASSWORD' >&2
+if [ -n "${TRADENET_PRIVATE_KEY:-}" ]; then
+  printf '%s\n' 'leaked TRADENET_PRIVATE_KEY' >&2
   exit 3
 fi
 if [ "${CODEX_HOME:-}" != /tmp/codex-home-marker ]; then
