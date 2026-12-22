@@ -264,6 +264,12 @@ func TestRenderStates(t *testing.T) {
 		"sample":   model.SampleSnapshot(now),
 	}
 	outDir := os.Getenv("CLOCK_RENDER_PREVIEW_DIR")
+	// The first frame also draws the backdrop and loads the fonts, once per
+	// renderer; keep that out of the per-frame time limit below, which it
+	// overran on a busy CI runner.
+	if _, err := r.Render(model.SampleSnapshot(now), 0); err != nil {
+		t.Fatal(err)
+	}
 	for name, snap := range snaps {
 		for frame := range bodyPages(snap) {
 			start := time.Now()
