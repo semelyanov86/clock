@@ -245,6 +245,50 @@ type Portfolio struct {
 	Positions       []Position
 }
 
+// Period is a span of whole days, both ends included.
+type Period struct {
+	From time.Time
+	To   time.Time
+}
+
+// AccountKind is what sort of account a balance belongs to; it picks the icon.
+type AccountKind int
+
+const (
+	// AccountBank is an everyday bank account.
+	AccountBank AccountKind = iota
+	// AccountSavings is a savings account.
+	AccountSavings
+	// AccountCash is a cash wallet.
+	AccountCash
+)
+
+// Account is one personal account: its balance in its own currency and the
+// change since the start of Finances.Month.
+type Account struct {
+	Name     string
+	Kind     AccountKind
+	Balance  float64
+	Currency string
+	Delta    Delta
+}
+
+// Finances are the personal finances of the current month up to today. Sums
+// are in Currency; Spent and PrevSpent are positive. Prev covers the same days
+// of the previous month, which the spending is compared with.
+type Finances struct {
+	Freshness
+	Month      Period
+	Prev       Period
+	Currency   string
+	Balance    float64 // Earned less Spent
+	Earned     float64
+	Spent      float64
+	PrevSpent  float64
+	SpentDelta Delta
+	Accounts   []Account
+}
+
 // NewsItem is one market-review headline.
 type NewsItem struct {
 	Title  string
@@ -296,7 +340,9 @@ type Snapshot struct {
 	Indices []Instrument
 	Brent   Instrument
 	FX      []Instrument
-	News    []NewsItem
+	// Finances are the personal accounts and the month's budget.
+	Finances Finances
+	News     []NewsItem
 	// NewsStale marks the headlines as left over from an earlier refresh.
 	NewsStale bool
 	Quotes    []Quote

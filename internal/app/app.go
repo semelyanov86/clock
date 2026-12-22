@@ -58,6 +58,11 @@ type PortfolioSource interface {
 	Portfolio(ctx context.Context) (model.Portfolio, error)
 }
 
+// FinanceSource fetches the personal finances of the current month.
+type FinanceSource interface {
+	Fetch(ctx context.Context) (model.Finances, error)
+}
+
 // NewsSource fetches market-review headlines.
 type NewsSource interface {
 	News(ctx context.Context, n int) ([]model.NewsItem, error)
@@ -104,6 +109,7 @@ type Device interface {
 type Deps struct {
 	Weather     WeatherSource
 	Portfolio   PortfolioSource
+	Finances    FinanceSource
 	News        NewsSource
 	Quotes      QuoteSource
 	History     HistorySource
@@ -713,6 +719,7 @@ func (a *App) fetchers() []struct {
 		{iv.Markets, a.doMarkets},
 		{iv.History, a.doHistory},
 		{iv.Portfolio, a.doPortfolio},
+		{iv.Finances, a.doFinances},
 		{iv.News, a.doNews},
 		{iv.Quote, a.doQuoteText},
 		{iv.Claude, a.doClaude},
@@ -986,6 +993,21 @@ func (a *App) doPortfolio(ctx context.Context) {
 		return
 	}
 	a.store.setPortfolio(p, a.now())
+}
+
+func (a *App) doFinances(ctx context.Context) {
+	if a.deps.Finances == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
+	defer cancel()
+	f, err := a.deps.Finances.Fetch(ctx)
+	if err != nil {
+		a.store.fail(srcFinances)
+		a.log.Warn("fetch finances", "err", err)
+		return
+	}
+	a.store.setFinances(f, a.now())
 }
 
 func (a *App) doNews(ctx context.Context) {

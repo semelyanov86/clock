@@ -285,11 +285,15 @@ func humanNumber(v float64, decimals int) string {
 	return out
 }
 
-// formatMoney prefixes the symbol for major currencies and suffixes others.
+// formatMoney prefixes the symbol for major currencies and suffixes others;
+// a minus goes before either ("−€210.40").
 func formatMoney(v float64, currency string, decimals int) string {
 	num := humanNumber(v, decimals)
 	switch currency {
 	case "€", "$", "¥", "£":
+		if abs, negative := strings.CutPrefix(num, "−"); negative {
+			return "−" + currency + abs
+		}
 		return currency + num
 	case "":
 		return num

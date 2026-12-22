@@ -200,6 +200,7 @@ func TestRenderStates(t *testing.T) {
 	stale := model.SampleSnapshot(now)
 	stale.Weather.Stale = true
 	stale.Portfolio.Stale = true
+	stale.Finances.Stale = true
 	stale.ETFs[0].Stale = true
 	stale.Brent.Stale = true
 	stale.FX[1].Stale = true
@@ -208,6 +209,7 @@ func TestRenderStates(t *testing.T) {
 
 	partial := model.SampleSnapshot(now)
 	partial.Portfolio = model.Portfolio{}
+	partial.Finances.Accounts = nil
 	partial.ETFs[1] = model.Instrument{Symbol: "NEVER", Name: "NEVER"}
 	partial.Brent = model.Instrument{Symbol: "BRENT", Name: "Brent Crude"}
 	partial.Weather = model.Weather{}
@@ -218,6 +220,12 @@ func TestRenderStates(t *testing.T) {
 	longText.Portfolio.Positions[0].Name = long
 	longText.Portfolio.Positions[0].Symbol = strings.Repeat("X", 300)
 	longText.ETFs[0].Name = long
+	longText.Finances.Accounts[0].Name = long
+	longText.Finances.Accounts[1].Balance = -123456789012.34
+	longText.Finances.Spent = 123456789012.34
+	for range 30 { // more accounts than the panel has rows
+		longText.Finances.Accounts = append(longText.Finances.Accounts, model.Account{Name: "Счёт", Currency: "€"})
+	}
 	longText.News = []model.NewsItem{{Title: strings.Repeat("Заголовок новости без конца ", 200)}}
 	longText.Quotes = []model.Quote{{Text: strings.Repeat("Длинная цитата ", 300), Author: long}}
 	longText.Weather.City = long
@@ -237,6 +245,9 @@ func TestRenderStates(t *testing.T) {
 	unknown := model.SampleSnapshot(now)
 	unknown.ETFs[0].Delta = model.Delta{PctMissing: true, AbsMissing: true}
 	unknown.ETFs[1].Delta = model.Delta{Abs: 0.4, PctMissing: true}
+	unknown.Finances.Accounts[0].Delta = model.Delta{PctMissing: true, AbsMissing: true}
+	unknown.Finances.SpentDelta = model.Delta{Abs: 3565.70, PctMissing: true}
+	unknown.Finances.Balance = -210.4
 	unknown.FX[0].Delta = model.Delta{Abs: -1.25, PctMissing: true}
 	unknown.Brent.Delta = model.Delta{PctMissing: true, AbsMissing: true}
 	unknown.Codex.Primary = model.UsageWindow{Valid: true, Utilization: 0.42, Duration: 5 * time.Hour, ResetAt: now.Add(2 * time.Hour)}
@@ -254,7 +265,7 @@ func TestRenderStates(t *testing.T) {
 	}
 	outDir := os.Getenv("CLOCK_RENDER_PREVIEW_DIR")
 	for name, snap := range snaps {
-		for frame := range 4 {
+		for frame := range bodyPages(snap) {
 			start := time.Now()
 			data, err := r.Render(snap, frame)
 			if err != nil {

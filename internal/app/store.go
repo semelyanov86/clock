@@ -36,6 +36,8 @@ type store struct {
 	weatherErr bool
 	portfolio  model.Portfolio
 	portErr    bool
+	finances   model.Finances
+	finErr     bool
 	etfs       []model.Instrument
 	indices    []model.Instrument
 	brent      model.Instrument
@@ -60,13 +62,14 @@ type historyEntry struct {
 
 // storeLimits are the per-source staleness limits.
 type storeLimits struct {
-	weather, portfolio, markets, news, claude, codex, antigravity time.Duration
+	weather, portfolio, finances, markets, news, claude, codex, antigravity time.Duration
 }
 
 func newStore(iv config.Intervals) *store {
 	return &store{limits: storeLimits{
 		weather:     staleAfter(iv.Weather),
 		portfolio:   staleAfter(iv.Portfolio),
+		finances:    staleAfter(iv.Finances),
 		markets:     staleAfter(iv.Markets),
 		news:        staleAfter(iv.News),
 		claude:      staleAfter(iv.Claude),
@@ -81,6 +84,7 @@ type source int
 const (
 	srcWeather source = iota
 	srcPortfolio
+	srcFinances
 	srcMarkets
 	srcNews
 	srcClaude
@@ -97,6 +101,8 @@ func (s *store) fail(src source) {
 		s.weatherErr = true
 	case srcPortfolio:
 		s.portErr = true
+	case srcFinances:
+		s.finErr = true
 	case srcMarkets:
 		s.marketsErr = true
 	case srcNews:
@@ -123,6 +129,14 @@ func (s *store) setPortfolio(p model.Portfolio, at time.Time) {
 	p.Freshness = model.Freshness{Updated: at}
 	s.mu.Lock()
 	s.portfolio, s.portErr = p, false
+	s.mu.Unlock()
+}
+
+func (s *store) setFinances(f model.Finances, at time.Time) {
+	f = cloneFinances(f)
+	f.Freshness = model.Freshness{Updated: at}
+	s.mu.Lock()
+	s.finances, s.finErr = f, false
 	s.mu.Unlock()
 }
 
@@ -192,6 +206,9 @@ func (s *store) snapshot(now time.Time) model.Snapshot {
 	portfolio := clonePortfolio(s.portfolio)
 	portfolio.Stale = stale(portfolio.Freshness, s.portErr, now, s.limits.portfolio)
 
+	finances := cloneFinances(s.finances)
+	finances.Stale = stale(finances.Freshness, s.finErr, now, s.limits.finances)
+
 	markets := func(in []model.Instrument) []model.Instrument {
 		out := slices.Clone(in)
 		for i := range out {
@@ -222,6 +239,7 @@ func (s *store) snapshot(now time.Time) model.Snapshot {
 		Indices:     indices,
 		Brent:       brent,
 		FX:          markets(s.fx),
+		Finances:    finances,
 		News:        news,
 		NewsStale:   len(news) > 0 && stale(model.Freshness{Updated: s.newsUpdated}, s.newsErr, now, s.limits.news),
 		Quotes:      slices.Clone(s.quotes),
@@ -274,6 +292,11 @@ func cloneWeather(w model.Weather) model.Weather {
 	w.Hours = slices.Clone(w.Hours)
 	w.Days = slices.Clone(w.Days)
 	return w
+}
+
+func cloneFinances(f model.Finances) model.Finances {
+	f.Accounts = slices.Clone(f.Accounts)
+	return f
 }
 
 func clonePortfolio(p model.Portfolio) model.Portfolio {

@@ -1,7 +1,7 @@
 // Command clock renders an 800×1280 dashboard (clock, weather, Freedom24
-// finance, calendar, news, quote) and pushes it to a Divoom Times Frame over the
-// LAN. It runs the same on a local-network machine and on a remote host that can
-// reach the device (e.g. via a WireGuard tunnel).
+// finance, Firefly III accounts, calendar, news, quote) and pushes it to a
+// Divoom Times Frame over the LAN. It runs the same on a local-network machine
+// and on a remote host that can reach the device (e.g. via a WireGuard tunnel).
 //
 // Modes (mutually exclusive):
 //
@@ -45,6 +45,7 @@ import (
 	"github.com/semelyanov86/clock/internal/config"
 	"github.com/semelyanov86/clock/internal/divoom"
 	"github.com/semelyanov86/clock/internal/favqs"
+	"github.com/semelyanov86/clock/internal/firefly"
 	"github.com/semelyanov86/clock/internal/freedom"
 	"github.com/semelyanov86/clock/internal/hardening"
 	"github.com/semelyanov86/clock/internal/model"
@@ -222,6 +223,18 @@ func wire(cfg config.Config, log *slog.Logger, rnd *render.Renderer) app.Deps {
 	deps.QuoteText = favqs.New(cfg.Favqs.Token, httpTimeout)
 	if !cfg.HasFavqs() {
 		log.Warn("FAVQS_API_TOKEN not set; falling back to quote-of-the-day (English)")
+	}
+
+	if cfg.HasFirefly() {
+		if loc, err := time.LoadLocation(cfg.ClockTZ); err != nil {
+			log.Error("init firefly", "err", err)
+		} else {
+			deps.Finances = firefly.New(cfg.Firefly.Server, cfg.Firefly.Token, httpTimeout,
+				firefly.WithLocation(loc), firefly.WithExcludedAccounts(cfg.Firefly.ExcludeAccounts))
+			log.Info("Firefly III finances page enabled", "excluded", cfg.Firefly.ExcludeAccounts)
+		}
+	} else {
+		log.Info("Firefly III finances page disabled (set FIREFLY_SERVER and FIREFLY_TOKEN to enable)")
 	}
 
 	if cfg.HasClaude() {

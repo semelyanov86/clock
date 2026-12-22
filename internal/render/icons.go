@@ -117,3 +117,53 @@ func drawBolt(dc *gg.Context, cx, cy, size float64) {
 	dc.ClosePath()
 	dc.Fill()
 }
+
+// drawAccountIcon paints an account's icon — a bank, a stack of coins, or a
+// wallet — on a tinted tile whose top-left corner is (x, y).
+func drawAccountIcon(dc *gg.Context, x, y, size float64, kind model.AccountKind) {
+	hex := theme.accent
+	switch kind {
+	case model.AccountSavings:
+		hex = theme.accent2
+	case model.AccountCash:
+		hex = theme.up
+	}
+	dc.SetHexColor(tintBg(hex))
+	dc.DrawRoundedRectangle(x, y, size, size, size*0.26)
+	dc.Fill()
+
+	dc.SetHexColor(hex)
+	bar := func(bx, by, w, h, radius float64) {
+		dc.DrawRoundedRectangle(x+bx*size, y+by*size, w*size, h*size, radius*size)
+	}
+	switch kind {
+	case model.AccountSavings:
+		for i := range 4 {
+			bar(0.25, 0.23+0.145*float64(i), 0.50, 0.105, 0.05)
+		}
+		dc.Fill()
+	case model.AccountCash:
+		bar(0.20, 0.27, 0.60, 0.48, 0.08)
+		dc.Fill()
+		dc.SetHexColor(tintBg(hex))
+		bar(0.20, 0.36, 0.52, 0.035, 0)
+		bar(0.56, 0.45, 0.24, 0.17, 0.05)
+		dc.Fill()
+		dc.SetHexColor(hex)
+		dc.DrawCircle(x+0.655*size, y+0.535*size, 0.045*size)
+		dc.Fill()
+	default:
+		dc.MoveTo(x+0.50*size, y+0.19*size)
+		dc.LineTo(x+0.81*size, y+0.37*size)
+		dc.LineTo(x+0.81*size, y+0.41*size)
+		dc.LineTo(x+0.19*size, y+0.41*size)
+		dc.LineTo(x+0.19*size, y+0.37*size)
+		dc.ClosePath()
+		dc.Fill()
+		for i := range 3 {
+			bar(0.26+0.205*float64(i), 0.46, 0.075, 0.21, 0)
+		}
+		bar(0.19, 0.71, 0.62, 0.075, 0.02)
+		dc.Fill()
+	}
+}

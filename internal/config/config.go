@@ -21,6 +21,7 @@ import (
 type Config struct {
 	Device      Device
 	Freedom     Freedom
+	Firefly     Firefly
 	Favqs       Favqs
 	Weather     Weather
 	Claude      Claude
@@ -112,6 +113,15 @@ type Freedom struct {
 	LogBodies   bool // when true, debug-log redacted response bodies for E2E
 }
 
+// Firefly holds the optional Firefly III connection behind the "Мои финансы"
+// page. Server and Token are set together; without them the page is left out.
+type Firefly struct {
+	Server string // base URL, without /api
+	Token  string // personal access token
+	// ExcludeAccounts are the names of asset accounts the page leaves out.
+	ExcludeAccounts []string
+}
+
 // Favqs holds the favqs.com API token.
 type Favqs struct {
 	Token string
@@ -169,6 +179,7 @@ type Intervals struct {
 	Weather   time.Duration
 	Markets   time.Duration
 	Portfolio time.Duration
+	Finances  time.Duration
 	News      time.Duration
 	Quote     time.Duration
 	// History refreshes the daily closes behind the markets-page charts; the
@@ -181,6 +192,9 @@ type Intervals struct {
 
 // HasFreedom reports whether the Tradernet API key pair is present.
 func (c Config) HasFreedom() bool { return c.Freedom.PublicKey != "" && c.Freedom.PrivateKey != "" }
+
+// HasFirefly reports whether the Firefly III server and token are present.
+func (c Config) HasFirefly() bool { return c.Firefly.Server != "" && c.Firefly.Token != "" }
 
 // HasFavqs reports whether a favqs token is present.
 func (c Config) HasFavqs() bool { return c.Favqs.Token != "" }
@@ -252,6 +266,12 @@ func LoadFrom(lookup LookupFunc) (Config, error) {
 			FXSymbols:    e.list("FREEDOM_FX_SYMBOLS", "EUR/RUR,USD/RUR,CNY/RUR"),
 			LogBodies:    getb("FREEDOM_LOG_BODIES", false),
 		},
+		Firefly: Firefly{
+			Server: e.str("FIREFLY_SERVER", ""),
+			Token:  e.str("FIREFLY_TOKEN", ""),
+			// raw: set but empty means "show every account".
+			ExcludeAccounts: splitList(e.raw("FIREFLY_EXCLUDE_ACCOUNTS", defaultFireflyExclude)),
+		},
 		Favqs: Favqs{Token: e.str("FAVQS_API_TOKEN", "")},
 		Weather: Weather{
 			Lat:  getf("WEATHER_LAT", 53.55),
@@ -286,6 +306,7 @@ func LoadFrom(lookup LookupFunc) (Config, error) {
 			Weather:     getd("WEATHER_INTERVAL", 10*time.Minute),
 			Markets:     getd("MARKETS_INTERVAL", 60*time.Second),
 			Portfolio:   getd("PORTFOLIO_INTERVAL", 90*time.Second),
+			Finances:    getd("FIREFLY_INTERVAL", 10*time.Minute),
 			News:        getd("NEWS_INTERVAL", 5*time.Minute),
 			Quote:       getd("QUOTE_INTERVAL", 30*time.Minute),
 			History:     getd("HISTORY_INTERVAL", 30*time.Minute),
@@ -356,6 +377,7 @@ func (c Config) validate() []error {
 		"WEATHER_INTERVAL":           c.Intervals.Weather,
 		"MARKETS_INTERVAL":           c.Intervals.Markets,
 		"PORTFOLIO_INTERVAL":         c.Intervals.Portfolio,
+		"FIREFLY_INTERVAL":           c.Intervals.Finances,
 		"NEWS_INTERVAL":              c.Intervals.News,
 		"QUOTE_INTERVAL":             c.Intervals.Quote,
 		"HISTORY_INTERVAL":           c.Intervals.History,
@@ -383,6 +405,13 @@ func (c Config) validate() []error {
 	// is accepted only for a loopback test server).
 	if err := hardening.CheckExternalURL(c.Freedom.APIURL); err != nil {
 		errs = append(errs, fmt.Errorf("invalid FREEDOM_API_URL: %w", err))
+	}
+	add((c.Firefly.Server == "") == (c.Firefly.Token == ""),
+		"FIREFLY_SERVER and FIREFLY_TOKEN must be set together")
+	if c.Firefly.Server != "" {
+		if err := hardening.CheckExternalURL(c.Firefly.Server); err != nil {
+			errs = append(errs, fmt.Errorf("invalid FIREFLY_SERVER: %w", err))
+		}
 	}
 	if c.Claude.Enabled {
 		add(c.Claude.CredentialsPath != "", "CLAUDE_CREDENTIALS_PATH must not be empty when CLAUDE_USAGE_ENABLED=true (could not resolve a default; set it explicitly)")
@@ -519,8 +548,11 @@ func (e envReader) boolean(key string, def bool) (bool, error) {
 	return b, nil
 }
 
-func (e envReader) list(key, def string) []string {
-	parts := strings.Split(e.str(key, def), ",")
+func (e envReader) list(key, def string) []string { return splitList(e.str(key, def)) }
+
+// splitList splits a comma-separated list, dropping blank entries.
+func splitList(raw string) []string {
+	parts := strings.Split(raw, ",")
 	out := make([]string, 0, len(parts))
 	for _, p := range parts {
 		if s := strings.TrimSpace(p); s != "" {
@@ -529,6 +561,10 @@ func (e envReader) list(key, def string) []string {
 	}
 	return out
 }
+
+// defaultFireflyExclude keeps the investment account (its value is on the
+// portfolio page) and PayPal off the finances page.
+const defaultFireflyExclude = "Инвестиционный счёт,Paypal"
 
 // defaultBrightnessSchedule ramps the display up in the morning (Berlin time):
 // the user blanks it at night, these points restore it. Override via

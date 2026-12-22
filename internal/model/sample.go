@@ -10,6 +10,9 @@ import (
 // network access or credentials.
 func SampleSnapshot(now time.Time) Snapshot {
 	day := now.Truncate(24 * time.Hour)
+	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
+	prevStart := monthStart.AddDate(0, -1, 0)
+	prevDay := min(now.Day(), monthStart.AddDate(0, 0, -1).Day())
 	fresh := Freshness{Updated: now}
 	return Snapshot{
 		Generated: now,
@@ -63,6 +66,22 @@ func SampleSnapshot(now time.Time) Snapshot {
 			{Freshness: fresh, Symbol: "EUR/RUB", Name: "Евро", Last: 98.72, Currency: "₽", Delta: Delta{Abs: 0.34, Pct: 0.35}},
 			{Freshness: fresh, Symbol: "USD/RUB", Name: "Доллар", Last: 91.05, Currency: "₽", Delta: Delta{Abs: -0.18, Pct: -0.20}},
 			{Freshness: fresh, Symbol: "CNY/RUB", Name: "Юань", Last: 12.58, Currency: "₽", Delta: Delta{Abs: 0.02, Pct: 0.16}},
+		},
+		Finances: Finances{
+			Freshness: fresh,
+			Month:     Period{From: monthStart, To: now},
+			Prev:      Period{From: prevStart, To: prevStart.AddDate(0, 0, prevDay-1)},
+			Currency:  "€",
+			Balance:   1284.30, Earned: 4850, Spent: 3565.70, PrevSpent: 3310.25,
+			SpentDelta: Delta{Abs: 255.45, Pct: 7.72},
+			Accounts: []Account{
+				{Name: "Girokonto", Kind: AccountBank, Balance: 1240.18, Currency: "€", Delta: Delta{Abs: 96.40, Pct: 8.43}},
+				{Name: "сберегательный счёт в банке", Kind: AccountSavings, Balance: 8200, Currency: "€", Delta: Delta{Abs: -900, Pct: -9.89}},
+				{Name: "Кошелёк с наличными", Kind: AccountCash, Balance: 310.50, Currency: "€", Delta: Delta{}},
+				{Name: "Рублёвый счёт", Kind: AccountBank, Balance: 24300.75, Currency: "₽", Delta: Delta{Abs: -61200, Pct: -71.58}},
+				{Name: "Карта", Kind: AccountBank, Balance: 642.09, Currency: "€", Delta: Delta{Abs: 318.77, Pct: 98.59}},
+				{Name: "Tagesgeld", Kind: AccountSavings, Balance: 1500, Currency: "€", Delta: Delta{Abs: 1500, PctMissing: true}},
+			},
 		},
 		News: []NewsItem{
 			{Title: "ЕЦБ сохранил ставку на уровне 4%, рынок ждёт снижения осенью", Date: now.Add(-40 * time.Minute), Source: "Freedom24"},

@@ -1,6 +1,7 @@
 package model
 
 import (
+	"math"
 	"testing"
 	"time"
 )
@@ -115,6 +116,10 @@ func TestSampleSnapshotIsComplete(t *testing.T) {
 		if fx.Currency != "₽" {
 			t.Errorf("sample FX %s quoted in %q", fx.Symbol, fx.Currency)
 		}
+	}
+	if f := s.Finances; !f.Available() || len(f.Accounts) == 0 || math.Abs(f.Earned-f.Spent-f.Balance) > 0.005 ||
+		math.Abs(f.Spent-f.PrevSpent-f.SpentDelta.Abs) > 0.005 {
+		t.Errorf("sample finances are missing or do not add up: %+v", f)
 	}
 	if len(s.News) == 0 || len(s.Quotes) == 0 || !s.Claude.Available() {
 		t.Error("sample lacks news, quotes or usage")

@@ -22,9 +22,31 @@ import (
 	"github.com/semelyanov86/clock/internal/model"
 )
 
-// numPages is the number of base rotating body pages. The optional AI-usage
-// page is appended at render time when either provider has data.
-const numPages = 3
+// bodyPage names one page of the rotation.
+type bodyPage int
+
+const (
+	bodyPortfolio bodyPage = iota
+	bodyMarkets
+	bodyFinances
+	bodyInfo
+	bodyAILimits
+)
+
+// bodyPages lists the pages snap rotates through, in order. Portfolio, markets
+// and info are always there; the opt-in pages join once they have data to show
+// — the finances after the markets, the AI limits at the end.
+func bodyPages(snap model.Snapshot) []bodyPage {
+	pages := []bodyPage{bodyPortfolio, bodyMarkets}
+	if snap.Finances.Available() {
+		pages = append(pages, bodyFinances)
+	}
+	pages = append(pages, bodyInfo)
+	if hasUsage(snap) {
+		pages = append(pages, bodyAILimits)
+	}
+	return pages
+}
 
 // maxJPEGBytes is the device's hard limit for a dial background.
 const maxJPEGBytes = 500 * 1024
@@ -81,25 +103,22 @@ func (r *Renderer) Render(snap model.Snapshot, frame int) ([]byte, error) {
 
 	body := bodyArea(headerBottom)
 
-	// The base pages always rotate; the AI-usage page joins the rotation when at
-	// least one provider has data (each usage widget is independently opt-in).
-	pageCount := numPages
-	if hasUsage(snap) {
-		pageCount++
-	}
-	page, turn := rotation(frame, pageCount)
-	switch page {
-	case 0:
+	pages := bodyPages(snap)
+	page, turn := rotation(frame, len(pages))
+	switch pages[page] {
+	case bodyPortfolio:
 		r.pagePortfolio(dc, snap, body)
-	case 1:
+	case bodyMarkets:
 		r.pageMarkets(dc, snap, body)
-	case 2:
+	case bodyFinances:
+		r.pageFinances(dc, snap, body)
+	case bodyInfo:
 		r.pageInfo(dc, snap, turn, body)
-	default:
+	case bodyAILimits:
 		r.pageAILimits(dc, snap, body)
 	}
 
-	r.drawFooter(dc, snap, page, pageCount)
+	r.drawFooter(dc, snap, page, len(pages))
 	return encodeJPEG(dc.Image())
 }
 

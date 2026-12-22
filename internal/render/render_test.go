@@ -38,11 +38,7 @@ func TestRenderProducesValidJPEG(t *testing.T) {
 		"empty":                  {Generated: now}, // no data must not panic
 	}
 	for name, snap := range snaps {
-		pageCount := numPages
-		if hasUsage(snap) {
-			pageCount++
-		}
-		for frame := 0; frame < pageCount; frame++ {
+		for frame := range bodyPages(snap) {
 			data, err := r.Render(snap, frame)
 			if err != nil {
 				t.Fatalf("%s frame %d: %v", name, frame, err)
