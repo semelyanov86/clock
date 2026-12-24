@@ -3,12 +3,18 @@ package render
 import (
 	"math"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/fogleman/gg"
 
 	"github.com/semelyanov86/clock/internal/model"
+)
+
+// Page heading geometry: the height it takes and the middle of its line (and
+// accent tab) below the area's top.
+const (
+	titleH   = 60.0
+	titleMid = 12.0
 )
 
 // sectionTitle draws a page heading: a vertical accent tab, the title, and a
@@ -18,7 +24,7 @@ func (r *Renderer) sectionTitle(dc *gg.Context, area rect, title string) float64
 	dc.DrawRoundedRectangle(area.x, area.y-4, 7, 32, 3)
 	dc.Fill()
 
-	r.text(dc, title, area.x+22, area.y+13, 0, fontBold, 30, theme.text)
+	r.textMid(dc, title, area.x+22, area.y+titleMid, 0, fontBold, 30, theme.text)
 
 	ry := area.y + 40
 	dc.SetHexColor(theme.strokeSoft)
@@ -27,7 +33,12 @@ func (r *Renderer) sectionTitle(dc *gg.Context, area rect, title string) float64
 	dc.SetHexColor(theme.accent)
 	dc.DrawRectangle(area.x, ry, 150, 2)
 	dc.Fill()
-	return area.y + 60
+	return area.y + titleH
+}
+
+// titleNote puts a short note at the right end of the heading's line.
+func (r *Renderer) titleNote(dc *gg.Context, area rect, note string) {
+	r.textMid(dc, note, area.x+area.w, area.y+titleMid, 1, fontRegular, 22, theme.muted)
 }
 
 // drawParagraph word-wraps s within maxW and returns the baseline below the
@@ -524,112 +535,4 @@ func (r *Renderer) usageMeter(dc *gg.Context, slot rect, title string, win model
 	if s := humanizeUntil(now, win.ResetAt); s != "" {
 		r.text(dc, s, x, slot.y+slot.h*0.84, 0, fontRegular, 17, theme.muted)
 	}
-}
-
-// pageInfo draws the month calendar, one headline and one quote. turn counts
-// completed page rotations; headline and quote advance by one per turn.
-func (r *Renderer) pageInfo(dc *gg.Context, snap model.Snapshot, turn int, area rect) {
-	t := snap.Generated.In(r.loc)
-	y := r.sectionTitle(dc, area, ruMonthNom(t.Month())+" "+strconv.Itoa(t.Year()))
-
-	calBottom := r.drawCalendar(dc, rect{x: area.x, y: y + 4, w: area.w, h: 360}, t)
-
-	// News panel (rotates per turn).
-	ny := calBottom + 16
-	fillPanelEdge(dc, area.x, ny, area.w, newsH, 16, theme.accent)
-	r.text(dc, "НОВОСТИ", area.x+26, ny+30, 0, fontBold, 20, theme.accent)
-	if snap.NewsStale {
-		r.staleChip(dc, area.x+26+r.measure(dc, "НОВОСТИ", fontBold, 20)+14, ny+30, 0)
-	}
-	if len(snap.News) > 0 {
-		item := snap.News[cycleIndex(turn, len(snap.News))]
-		r.drawParagraph(dc, item.Title, theme.text, area.x+26, ny+46, area.w-52, 34, fontBold, 26, 3)
-	} else {
-		r.text(dc, "нет новостей", area.x+26, ny+90, 0, fontRegular, 22, theme.muted)
-	}
-
-	// Quote panel fills the remainder, with an oversized decorative mark.
-	qp := quotePanel(area, t)
-	qy, qh := qp.y, qp.h
-	fillPanel(dc, area.x, qy, area.w, qh, 16)
-	if len(snap.Quotes) == 0 {
-		return
-	}
-	q := snap.Quotes[cycleIndex(turn, len(snap.Quotes))]
-
-	// Oversized opening mark watermark in the top-left corner.
-	dc.SetColor(withAlpha(theme.accent, 0.13))
-	dc.SetFontFace(r.fonts.face(fontBold, 150))
-	dc.DrawStringAnchored("“", area.x+56, qy+70, 0.5, 0.5)
-
-	lay := r.layoutQuote(dc, q, rect{x: area.x, y: qy, w: area.w, h: qh})
-	r.drawParagraph(dc, q.Text, theme.text, area.x+36, lay.top, area.w-72, lay.lineH, fontRegular, lay.size, lay.lines)
-	if lay.hasAuthor {
-		r.text(dc, r.fit(dc, "— "+q.Author, fontBold, quoteAuthorSize, area.w-64), area.x+area.w-28, lay.authorY, 1, fontBold, quoteAuthorSize, theme.accent2)
-	}
-}
-
-// newsH is the height of the headline panel on the info page.
-const newsH = 154
-
-// quotePanel is the quote card of the info page: whatever the calendar (4–6
-// rows) and the headline leave of the page area.
-func quotePanel(area rect, t time.Time) rect {
-	titleBottom := area.y + 60 // see sectionTitle
-	ny := calendarBottom(titleBottom+4, t) + 16
-	qy := ny + newsH + 16
-	return rect{x: area.x, y: qy, w: area.w, h: max(area.y+area.h-qy, 90)}
-}
-
-const (
-	quoteAuthorSize = 22.0
-	quotePadTop     = 28.0
-	quotePadBottom  = 16.0
-	// quoteAuthorGap is the distance from the last line's baseline to the
-	// author's vertical centre.
-	quoteAuthorGap = 34.0
-)
-
-// quoteLayout is where a quote's text and author go inside its panel.
-type quoteLayout struct {
-	size, lineH float64
-	lines       int     // text lines drawn (the rest is cut with an ellipsis)
-	top         float64 // drawParagraph's topY
-	lastBase    float64 // baseline of the last line
-	hasAuthor   bool
-	authorY     float64 // vertical centre of the author line
-}
-
-// layoutQuote reserves the author's height first and then fits as many text
-// lines as the panel allows (shrinking the type once before cutting), so the
-// author never lands on the text however tall the calendar above is.
-func (r *Renderer) layoutQuote(dc *gg.Context, q model.Quote, panel rect) quoteLayout {
-	hasAuthor := strings.TrimSpace(q.Author) != ""
-	reserve := quotePadBottom
-	if hasAuthor {
-		reserve += quoteAuthorGap + quoteAuthorSize/2
-	}
-	var lay quoteLayout
-	for _, st := range []struct{ size, lineH float64 }{{26, 36}, {22, 31}} {
-		// Baseline of line n (1-based) = top + 0.9·size + (n−1)·lineH; descenders
-		// reach ~0.25·size below it.
-		room := panel.h - quotePadTop - reserve - 0.9*st.size - 0.25*st.size
-		fit := 1 + int(math.Floor(room/st.lineH))
-		fit = max(1, min(fit, 4))
-		n := len(r.wrap(dc, q.Text, fontRegular, st.size, panel.w-72))
-		lay = quoteLayout{size: st.size, lineH: st.lineH, lines: min(n, fit), hasAuthor: hasAuthor}
-		if n <= fit {
-			break
-		}
-	}
-	lay.lines = max(lay.lines, 1)
-
-	blockH := 0.9*lay.size + float64(lay.lines-1)*lay.lineH + 0.25*lay.size
-	if hasAuthor {
-		blockH += quoteAuthorGap + quoteAuthorSize/2 - 0.25*lay.size
-	}
-	lay.top = panel.y + max(quotePadTop, (panel.h-blockH)/2)
-	lay.lastBase = lay.top + 0.9*lay.size + float64(lay.lines-1)*lay.lineH
-	lay.authorY = lay.lastBase + quoteAuthorGap
-	return lay
 }

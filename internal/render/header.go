@@ -72,22 +72,26 @@ func (r *Renderer) drawDate(dc *gg.Context, generated time.Time) {
 
 func (r *Renderer) drawWeatherNow(dc *gg.Context, w model.Weather) {
 	drawWeatherIcon(dc, 74, 232, 78, w.Now.Code)
-	r.text(dc, roundTemp(w.Now.TempC), 126, 228, 0, fontBold, 64, theme.text)
+	temp := roundTemp(w.Now.TempC)
+	r.text(dc, temp, 126, 228, 0, fontBold, 64, theme.text)
 
 	// Condition + city sit between the big temperature and the stat cluster. The
 	// label shrinks (rather than truncates) so a long word never crosses into the
-	// first divider, and the block is capped well short of the readouts.
+	// first divider, and the block is capped well short of the readouts. A wide
+	// temperature ("−12°") pushes the block right instead of touching it.
+	x := max(250, 126+r.measure(dc, temp, fontBold, 64)+14)
+	maxW := min(150, 406-x)
 	_, label := model.DescribeWMO(w.Now.Code)
-	labelSize := r.fitSize(dc, label, fontBold, 26, 18, 150)
-	r.text(dc, label, 250, 212, 0, fontBold, labelSize, theme.accent2)
+	labelSize := r.fitSize(dc, label, fontBold, 26, 18, maxW)
+	r.text(dc, r.fit(dc, label, fontBold, labelSize, maxW), x, 212, 0, fontBold, labelSize, theme.accent2)
 	switch {
 	case w.Stale:
 		// The reading is old: say so where the city goes.
-		r.staleChip(dc, 250, 250, 0)
+		r.staleChip(dc, x, 250, 0)
 	case w.City != "":
-		r.text(dc, r.fit(dc, w.City, fontRegular, 24, 150), 250, 250, 0, fontRegular, 24, theme.muted)
+		r.text(dc, r.fit(dc, w.City, fontRegular, 24, maxW), x, 250, 0, fontRegular, 24, theme.muted)
 	default:
-		r.text(dc, "—", 250, 250, 0, fontRegular, 24, theme.muted)
+		r.text(dc, "—", x, 250, 0, fontRegular, 24, theme.muted)
 	}
 
 	// HUD readout cluster: three labelled stats, fenced off from the weather block
@@ -115,7 +119,7 @@ func (r *Renderer) drawForecast(dc *gg.Context, w model.Weather) {
 		}
 		h := w.Hours[i]
 		r.miniCard(dc, hourCenters[i], 312, h.Time.In(r.loc).Format("15:04"), h.Code, func(cx, y float64) {
-			r.text(dc, roundTemp(h.TempC), cx, y, 0.5, fontBold, 24, theme.text)
+			r.textMid(dc, roundTemp(h.TempC), cx, y, 0.5, fontBold, 24, theme.text)
 		})
 	}
 
@@ -134,9 +138,9 @@ func (r *Renderer) drawForecast(dc *gg.Context, w model.Weather) {
 // miniCard draws a small forecast cell: a label, an icon, and a value drawn by
 // the supplied callback (a single temperature for hours, a hi/lo for days).
 func (r *Renderer) miniCard(dc *gg.Context, cx, top float64, label string, code int, value func(cx, y float64)) {
-	r.text(dc, label, cx, top+18, 0.5, fontBold, 18, theme.muted)
-	drawWeatherIcon(dc, cx, top+58, 42, code)
-	value(cx, top+96)
+	r.textMid(dc, label, cx, top+17, 0.5, fontBold, 18, theme.muted)
+	drawWeatherIcon(dc, cx, top+52, 42, code)
+	value(cx, top+90)
 }
 
 // drawHiLo draws "max / min" centred on cx with the high temperature bright and
@@ -147,7 +151,7 @@ func (r *Renderer) drawHiLo(dc *gg.Context, cx, y float64, hi, lo string) {
 	wSep := r.measure(dc, sep, fontBold, 22)
 	wLo := r.measure(dc, lo, fontBold, 22)
 	x := cx - (wHi+wSep+wLo)/2
-	r.text(dc, hi, x, y, 0, fontBold, 22, theme.text)
-	r.text(dc, sep, x+wHi, y, 0, fontBold, 22, theme.faint)
-	r.text(dc, lo, x+wHi+wSep, y, 0, fontBold, 22, theme.muted)
+	r.textMid(dc, hi, x, y, 0, fontBold, 22, theme.text)
+	r.textMid(dc, sep, x+wHi, y, 0, fontBold, 22, theme.faint)
+	r.textMid(dc, lo, x+wHi+wSep, y, 0, fontBold, 22, theme.muted)
 }

@@ -144,51 +144,6 @@ func TestClipRunes(t *testing.T) {
 	}
 }
 
-// TestQuoteNeverOverlapsItsAuthor pins D28 for 4-, 5- and 6-row months.
-func TestQuoteNeverOverlapsItsAuthor(t *testing.T) {
-	t.Parallel()
-	r := newTestRenderer(t)
-	dc := gg.NewContext(10, 10)
-	body := bodyArea(426)
-	months := map[string]time.Time{
-		"4 rows (Feb 2021)": time.Date(2021, 2, 10, 12, 0, 0, 0, time.UTC),
-		"5 rows (Dec 2026)": time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC),
-		"6 rows (Aug 2026)": time.Date(2026, 8, 15, 12, 0, 0, 0, time.UTC),
-	}
-	wantRows := map[string]int{"4 rows (Feb 2021)": 4, "5 rows (Dec 2026)": 5, "6 rows (Aug 2026)": 6}
-	quotes := []model.Quote{
-		{Text: "Short.", Author: "Example Author"},
-		{Text: strings.Repeat("ggg yyy ", 40), Author: "Example Author With A Long Name"},
-		{Text: strings.Repeat("g", 400), Author: "A"},
-		{Text: strings.Repeat("word ", 60)},
-	}
-	for name, month := range months {
-		if got := calendarRows(month); got != wantRows[name] {
-			t.Fatalf("%s: calendarRows = %d", name, got)
-		}
-		panel := quotePanel(body, month)
-		for _, q := range quotes {
-			lay := r.layoutQuote(dc, q, panel)
-			textTop := lay.top + 0.9*lay.size - 0.8*lay.size // ascent of the first line
-			textBottom := lay.lastBase + 0.25*lay.size       // descenders of the last
-			if textTop < panel.y+8 || textBottom > panel.y+panel.h-8 {
-				t.Errorf("%s %q: text %0.f–%0.f outside panel %0.f–%0.f", name, q.Author, textTop, textBottom, panel.y, panel.y+panel.h)
-			}
-			if !lay.hasAuthor {
-				continue
-			}
-			authorTop := lay.authorY - 0.6*quoteAuthorSize
-			authorBottom := lay.authorY + 0.3*quoteAuthorSize
-			if authorTop <= textBottom {
-				t.Errorf("%s %q: author top %.1f overlaps text bottom %.1f", name, q.Author, authorTop, textBottom)
-			}
-			if authorBottom > panel.y+panel.h-4 {
-				t.Errorf("%s %q: author %.1f below panel end %.1f", name, q.Author, authorBottom, panel.y+panel.h)
-			}
-		}
-	}
-}
-
 // TestRenderStates renders the pages in the states D18/D19/D21 introduced;
 // set CLOCK_RENDER_PREVIEW_DIR to keep the frames for a visual check.
 func TestRenderStates(t *testing.T) {

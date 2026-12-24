@@ -7,77 +7,110 @@ import (
 	"github.com/fogleman/gg"
 )
 
-// drawCalendar draws the month grid for the date t (Monday-first, Russian
-// headers, current day highlighted) within area and returns its bottom y.
+// Calendar geometry. The panel keeps its height whatever the month: the 4–6
+// week rows share what the weekday line leaves.
 const (
-	calHeaderH = 38
-	calRowH    = 50
+	calendarH    = 318.0
+	calHeadH     = 50.0 // weekday line, down to its rule
+	calPadBottom = 10.0
+	calWeekW     = 66.0 // week-number column
+	calPadRight  = 10.0
+	calMarkMaxH  = 46.0 // today's marker and the current week's band
 )
 
-// calendarRows is the number of week rows the month of t needs (4–6).
-func calendarRows(t time.Time) int {
-	first := time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, t.Location())
-	daysInMonth := first.AddDate(0, 1, 0).AddDate(0, 0, -1).Day()
-	return max(1, (mondayIndex(first.Weekday())+daysInMonth+6)/7)
+// calendarDay is one cell of the month grid.
+type calendarDay struct {
+	date    time.Time
+	inMonth bool
 }
 
-// calendarBottom is the y below a calendar drawn at top for the month of t.
-func calendarBottom(top float64, t time.Time) float64 {
-	return top + calHeaderH + float64(calendarRows(t))*calRowH + 6
+// calendarWeeks returns the Monday-first weeks that cover the month of t (4–6),
+// completed with the days of the neighbouring months.
+func calendarWeeks(t time.Time) [][7]calendarDay {
+	first := time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, t.Location())
+	next := first.AddDate(0, 1, 0)
+	var weeks [][7]calendarDay
+	for day := first.AddDate(0, 0, -mondayIndex(first.Weekday())); day.Before(next); {
+		var week [7]calendarDay
+		for i := range week {
+			week[i] = calendarDay{date: day, inMonth: day.Month() == t.Month()}
+			day = day.AddDate(0, 0, 1)
+		}
+		weeks = append(weeks, week)
+	}
+	return weeks
 }
 
-func (r *Renderer) drawCalendar(dc *gg.Context, area rect, t time.Time) float64 {
-	const headerH = calHeaderH
-	const rowH = calRowH
+// drawCalendar draws the month of t in panel c: ISO week numbers on the left, a
+// tinted weekend, the current week as a band and today as a solid marker.
+func (r *Renderer) drawCalendar(dc *gg.Context, c rect, t time.Time) {
+	fillPanel(dc, c.x, c.y, c.w, c.h, 16)
 
-	first := time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, t.Location())
-	firstCol := mondayIndex(first.Weekday())
-	daysInMonth := first.AddDate(0, 1, 0).AddDate(0, 0, -1).Day()
+	weeks := calendarWeeks(t)
+	gridX, gridY := c.x+calWeekW, c.y+calHeadH
+	colW := (c.w - calWeekW - calPadRight) / 7
+	rowH := (c.h - calHeadH - calPadBottom) / float64(len(weeks))
+	markH := min(rowH-4, calMarkMaxH)
+	colX := func(col int) float64 { return gridX + (float64(col)+0.5)*colW }
 
-	colW := area.w / 7
+	dc.SetColor(withAlpha(theme.down, 0.07))
+	dc.DrawRoundedRectangle(gridX+5*colW, c.y+8, 2*colW, c.h-16, 12)
+	dc.Fill()
 
-	// Weekday headers.
-	for c, name := range ruWeekHeaders {
-		cx := area.x + float64(c)*colW + colW/2
+	r.textMid(dc, "нед.", c.x+calWeekW/2, c.y+calHeadH/2+1, 0.5, fontRegular, 16, theme.faint)
+	for col, name := range ruWeekHeaders {
 		hex := theme.muted
-		if c >= 5 { // Sat, Sun
+		if col >= 5 {
 			hex = theme.down
 		}
-		r.text(dc, name, cx, area.y+18, 0.5, fontBold, 20, hex)
+		r.textMid(dc, name, colX(col), c.y+calHeadH/2+1, 0.5, fontBold, 20, hex)
 	}
+	dc.SetHexColor(theme.stroke)
+	dc.DrawRectangle(c.x+16, gridY-1, c.w-32, 1)
+	dc.Fill()
 
-	gridTop := area.y + headerH
-	today := -1
-	if t.Year() == first.Year() && t.Month() == first.Month() {
-		today = t.Day()
-	}
-
-	for day := 1; day <= daysInMonth; day++ {
-		idx := firstCol + day - 1
-		col := idx % 7
-		row := idx / 7
-		cx := area.x + float64(col)*colW + colW/2
-		cy := gridTop + float64(row)*rowH + rowH/2
-
-		hex := theme.text
-		if col >= 5 {
-			hex = "#E78A8F" // softened weekend red
-		}
-		if day == today {
-			// Soft glow ring, then a solid accent disc with a dark numeral.
-			glow := gg.NewRadialGradient(cx, cy, 0, cx, cy, 34)
-			glow.AddColorStop(0, withAlpha(theme.accent, 0.45))
-			glow.AddColorStop(1, withAlpha(theme.accent, 0))
-			dc.SetFillStyle(glow)
-			dc.DrawCircle(cx, cy, 34)
+	year, month, today := t.Date()
+	_, thisWeek := t.ISOWeek()
+	for row, week := range weeks {
+		cy := gridY + (float64(row)+0.5)*rowH + 1
+		_, number := week[0].date.ISOWeek()
+		numberHex := theme.faint
+		if number == thisWeek {
+			numberHex = theme.accent
+			dc.SetColor(withAlpha(theme.accent, 0.10))
+			dc.DrawRoundedRectangle(c.x+10, cy-markH/2, c.w-20, markH, 12)
 			dc.Fill()
-			dc.SetHexColor(theme.accent)
-			dc.DrawCircle(cx, cy, 22)
-			dc.Fill()
-			hex = theme.bgBottom // dark number on the bright circle
 		}
-		r.text(dc, strconv.Itoa(day), cx, cy, 0.5, fontBold, 24, hex)
-	}
+		r.textMid(dc, strconv.Itoa(number), c.x+calWeekW/2, cy, 0.5, fontRegular, 18, numberHex)
 
-	return calendarBottom(area.y, t)
+		for col, day := range week {
+			y, m, d := day.date.Date()
+			isToday := y == year && m == month && d == today
+			if isToday {
+				dc.SetHexColor(theme.accent)
+				dc.DrawRoundedRectangle(colX(col)-32, cy-markH/2, 64, markH, 12)
+				dc.Fill()
+			}
+			r.textMid(dc, strconv.Itoa(d), colX(col), cy, 0.5, fontBold, 24, dayColor(day, col >= 5, isToday, t))
+		}
+	}
+}
+
+// dayColor is the numeral's colour: dark on today's marker, bright for the days
+// ahead, dimmer for the past ones, barely there for the neighbouring months.
+func dayColor(day calendarDay, weekend, isToday bool, now time.Time) string {
+	hex := theme.text
+	if weekend {
+		hex = mixHex(theme.down, theme.text, 0.25)
+	}
+	switch {
+	case isToday:
+		return theme.bgBottom
+	case !day.inMonth:
+		return mixHex(hex, theme.panelBottom, 0.78)
+	case day.date.Before(now):
+		return mixHex(hex, theme.panelBottom, 0.42)
+	default:
+		return hex
+	}
 }

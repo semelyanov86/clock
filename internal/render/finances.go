@@ -34,7 +34,7 @@ func (r *Renderer) pageFinances(dc *gg.Context, snap model.Snapshot, area rect) 
 	if ok {
 		// The data's own period, which for a moment after midnight on the 1st is
 		// still the month before.
-		r.text(dc, periodLabel(f.Month), area.x+area.w, area.y+15, 1, fontRegular, 22, theme.muted)
+		r.titleNote(dc, area, periodLabel(f.Month))
 	}
 
 	w := (area.w - financeGap) / 2
