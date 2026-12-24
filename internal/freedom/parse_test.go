@@ -448,8 +448,9 @@ func TestParseFlexibleTime(t *testing.T) {
 		{"unix number", []json.RawMessage{json.RawMessage(strconv.FormatInt(want.Unix(), 10))}, want},
 		{"unix string", []json.RawMessage{json.RawMessage(`"` + strconv.FormatInt(want.Unix(), 10) + `"`)}, want},
 		{"rfc3339", []json.RawMessage{json.RawMessage(`"2026-12-01T10:00:00Z"`)}, want},
-		{"sql", []json.RawMessage{json.RawMessage(`"2026-12-01 10:00:00"`)}, want},
-		{"fallback to second", []json.RawMessage{json.RawMessage(`null`), json.RawMessage(`"2026-12-01"`)}, time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)},
+		{"market review", []json.RawMessage{json.RawMessage(`"2026.12.01 13:00:00"`)}, want},
+		{"sql", []json.RawMessage{json.RawMessage(`"2026-12-01 13:00:00"`)}, want},
+		{"fallback to second", []json.RawMessage{json.RawMessage(`null`), json.RawMessage(`"2026-12-01"`)}, time.Date(2026, 12, 1, 0, 0, 0, 0, gatewayZone)},
 		{"garbage", []json.RawMessage{json.RawMessage(`"soon"`)}, time.Time{}},
 	}
 	for _, tt := range tests {

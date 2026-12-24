@@ -781,6 +781,10 @@ func quoteDelta(last float64, pcp, chg, prevClose flexFloat) model.Delta {
 	return d
 }
 
+// gatewayZone is the zone of the times the gateway sends without one: Moscow,
+// as its candle requests document and its news dates show (verified 2026-12-24).
+var gatewayZone = time.FixedZone("MSK", 3*60*60)
+
 func parseFlexibleTime(vals ...json.RawMessage) time.Time {
 	for _, v := range vals {
 		if len(v) == 0 || string(v) == "null" {
@@ -794,8 +798,8 @@ func parseFlexibleTime(vals ...json.RawMessage) time.Time {
 		if n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil && n > 0 {
 			return time.Unix(n, 0)
 		}
-		for _, layout := range []string{time.RFC3339, "2006-01-02 15:04:05", "2006-01-02T15:04:05", "2006-01-02"} {
-			if t, err := time.Parse(layout, s); err == nil {
+		for _, layout := range []string{time.RFC3339, "2006.01.02 15:04:05", "2006-01-02 15:04:05", "2006-01-02T15:04:05", "2006-01-02"} {
+			if t, err := time.ParseInLocation(layout, s, gatewayZone); err == nil {
 				return t
 			}
 		}
