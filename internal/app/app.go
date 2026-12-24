@@ -73,7 +73,7 @@ type QuoteSource interface {
 	Quotes(ctx context.Context, symbols []string) (map[string]model.Instrument, error)
 }
 
-// QuoteTextSource fetches text quotes (favqs).
+// QuoteTextSource fetches text quotes (Wikiquote, favqs).
 type QuoteTextSource interface {
 	Fetch(ctx context.Context) ([]model.Quote, error)
 }
@@ -114,6 +114,7 @@ type Deps struct {
 	Quotes      QuoteSource
 	History     HistorySource
 	QuoteText   QuoteTextSource
+	QuoteBackup QuoteTextSource // fills the quote card until QuoteText answers
 	Claude      UsageSource
 	Codex       UsageSource
 	Antigravity UsageSource
@@ -1025,19 +1026,30 @@ func (a *App) doNews(ctx context.Context) {
 	a.store.setNews(n, a.now())
 }
 
+// doQuoteText refreshes the quotes. A quote does not age, so after a failure the
+// previous ones simply stay; the backup only fills an empty card.
 func (a *App) doQuoteText(ctx context.Context) {
 	if a.deps.QuoteText == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
-	defer cancel()
-	q, err := a.deps.QuoteText.Fetch(ctx)
+	q, err := fetchQuoteText(ctx, a.deps.QuoteText)
 	if err != nil {
-		// A quote does not age: the previous one simply stays.
 		a.log.Warn("fetch quote", "err", err)
-		return
+		if a.deps.QuoteBackup == nil || a.store.hasQuotes() {
+			return
+		}
+		if q, err = fetchQuoteText(ctx, a.deps.QuoteBackup); err != nil {
+			a.log.Warn("fetch backup quote", "err", err)
+			return
+		}
 	}
 	a.store.setQuotes(q)
+}
+
+func fetchQuoteText(ctx context.Context, src QuoteTextSource) ([]model.Quote, error) {
+	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
+	defer cancel()
+	return src.Fetch(ctx)
 }
 
 func (a *App) doClaude(ctx context.Context) {

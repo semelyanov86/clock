@@ -51,6 +51,7 @@ import (
 	"github.com/semelyanov86/clock/internal/model"
 	"github.com/semelyanov86/clock/internal/render"
 	"github.com/semelyanov86/clock/internal/weather"
+	"github.com/semelyanov86/clock/internal/wikiquote"
 )
 
 const (
@@ -220,9 +221,10 @@ func wire(cfg config.Config, log *slog.Logger, rnd *render.Renderer) app.Deps {
 		deps.Weather = w
 	}
 
-	deps.QuoteText = favqs.New(cfg.Favqs.Token, httpTimeout)
+	deps.QuoteText = wikiquote.New(httpTimeout)
+	deps.QuoteBackup = favqs.New(cfg.Favqs.Token, httpTimeout)
 	if !cfg.HasFavqs() {
-		log.Warn("FAVQS_API_TOKEN not set; falling back to quote-of-the-day (English)")
+		log.Info("FAVQS_API_TOKEN not set; the backup for Wikiquote is one English quote of the day")
 	}
 
 	if cfg.HasFirefly() {

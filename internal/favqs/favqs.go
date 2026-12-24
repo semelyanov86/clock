@@ -1,6 +1,7 @@
-// Package favqs fetches English quotes from favqs.com. With an API token it
-// reads a page of quotes (rotated by the caller); without a token it falls back
-// to the public quote-of-the-day endpoint.
+// Package favqs fetches English quotes from favqs.com, the backup for the
+// Russian ones of package wikiquote. With an API token it reads a page of quotes
+// (rotated by the caller); without a token it falls back to the public
+// quote-of-the-day endpoint.
 package favqs
 
 import (
@@ -22,6 +23,11 @@ import (
 const maxResponseBytes = 4 << 20
 
 const defaultBaseURL = "https://favqs.com/api"
+
+// listPages is how many pages of the public list to pick from. The list had 21
+// on 2026-12-24 and is not said to stay that long; see list for a page past
+// its end.
+const listPages = 20
 
 // Client fetches quotes from favqs.com.
 type Client struct {
@@ -66,8 +72,26 @@ func (c *Client) Fetch(ctx context.Context) ([]model.Quote, error) {
 	return c.list(ctx)
 }
 
+// list returns a random page of the public list, so refreshes vary. Past the
+// end of the list there is nothing to show; the first page always has quotes.
 func (c *Client) list(ctx context.Context) ([]model.Quote, error) {
-	page := rand.IntN(30) + 1 // vary the page across refreshes
+	page := rand.IntN(listPages) + 1
+	quotes, err := c.page(ctx, page)
+	if err == nil && len(quotes) == 0 && page > 1 {
+		quotes, err = c.page(ctx, 1)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(quotes) == 0 {
+		return nil, errors.New("favqs returned no quotes")
+	}
+	return quotes, nil
+}
+
+// page returns the quotes of one page of the public list, none if the page is
+// past its end.
+func (c *Client) page(ctx context.Context, page int) ([]model.Quote, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/quotes?page="+strconv.Itoa(page), nil)
 	if err != nil {
 		return nil, fmt.Errorf("new request: %w", err)
@@ -80,6 +104,7 @@ func (c *Client) list(ctx context.Context) ([]model.Quote, error) {
 	}
 	var r struct {
 		Quotes []struct {
+			ID     int    `json:"id"`
 			Body   string `json:"body"`
 			Author string `json:"author"`
 		} `json:"quotes"`
@@ -90,13 +115,12 @@ func (c *Client) list(ctx context.Context) ([]model.Quote, error) {
 	out := make([]model.Quote, 0, len(r.Quotes))
 	for _, q := range r.Quotes {
 		text := strings.TrimSpace(q.Body)
-		if text == "" {
+		// favqs answers a page past the end with HTTP 200 and one made-up
+		// entry: id 0, body "No quotes found".
+		if q.ID == 0 || text == "" {
 			continue
 		}
 		out = append(out, model.Quote{Text: text, Author: strings.TrimSpace(q.Author)})
-	}
-	if len(out) == 0 {
-		return nil, errors.New("favqs returned no quotes")
 	}
 	return out, nil
 }

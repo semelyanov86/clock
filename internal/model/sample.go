@@ -89,8 +89,8 @@ func SampleSnapshot(now time.Time) Snapshot {
 			{Title: "Индекс S&P 500 обновил исторический максимум", Date: now.Add(-3 * time.Hour), Source: "Freedom24"},
 		},
 		Quotes: []Quote{
-			{Text: "The only way to do great work is to love what you do.", Author: "Steve Jobs"},
-			{Text: "Risk comes from not knowing what you are doing.", Author: "Warren Buffett"},
+			{Text: "Представьте себе, какая была бы тишина, если бы люди говорили только то, что знают.", Author: "Карел Чапек"},
+			{Text: "Умом Россию не понять,\nАршином общим не измерить:\nУ ней особенная стать —\nВ Россию можно только верить.", Author: "Ф. И. Тютчев"},
 		},
 		Claude: ProviderUsage{
 			Updated: now,

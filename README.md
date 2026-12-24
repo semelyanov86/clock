@@ -36,7 +36,7 @@ LAN-API Divoom в инструменты для Claude Code.
 ├── README.md                 # этот файл
 ├── assets/divoom/            # единственный каталог, откуда MCP может загружать файлы (DIVOOM_ASSET_ROOT)
 ├── cmd/clock/                # точка входа Go-сервиса и разовых команд
-├── internal/                 # app, render, divoom, freedom, firefly, weather, favqs, *usage, config, hardening
+├── internal/                 # app, render, divoom, freedom, firefly, weather, wikiquote, favqs, *usage, config, hardening
 ├── deploy/                   # серверная инфраструктура (systemd, WireGuard и т.п.)
 │   ├── clock.service         # эталон юнита сервиса (Type=notify, песочница)
 │   ├── claude-token-refresh.{sh,service} # продление OAuth-токена Claude официальным CLI

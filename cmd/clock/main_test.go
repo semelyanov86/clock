@@ -388,7 +388,7 @@ func TestWireRespectsOptIns(t *testing.T) {
 	var log bytes.Buffer
 	deps := wire(cfg, newLogger("info", &log), nil)
 	if deps.Portfolio == nil || deps.News == nil || deps.Quotes == nil || deps.Claude == nil ||
-		deps.Codex == nil || deps.Antigravity == nil || deps.Weather == nil || deps.QuoteText == nil {
+		deps.Codex == nil || deps.Antigravity == nil || deps.Weather == nil || deps.QuoteText == nil || deps.QuoteBackup == nil {
 		t.Errorf("deps not wired: %+v", deps)
 	}
 	if !strings.Contains(log.String(), "API key pair") {

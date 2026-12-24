@@ -174,6 +174,12 @@ func (s *store) setQuotes(q []model.Quote) {
 	s.mu.Unlock()
 }
 
+func (s *store) hasQuotes() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.quotes) > 0
+}
+
 func (s *store) setClaude(u model.ProviderUsage) {
 	u.Stale = false
 	s.mu.Lock()
