@@ -18,13 +18,14 @@ func BenchmarkRender(b *testing.B) {
 		b.Fatalf("New: %v", err)
 	}
 	snap := model.SampleSnapshot(time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC))
-	pages := []string{"portfolio", "markets", "info", "ai"}
+	pages := []string{"portfolio", "markets", "finances", "info", "ai", "photo"}
 	for frame, name := range pages {
 		b.Run(name, func(b *testing.B) {
 			b.ReportAllocs()
 			var size int
 			for b.Loop() {
-				data, err := r.Render(snap, frame)
+				out, err := r.Render(snap, frame)
+				data := out.JPEG
 				if err != nil {
 					b.Fatalf("Render: %v", err)
 				}

@@ -4,6 +4,7 @@
 package model
 
 import (
+	"image"
 	"strings"
 	"time"
 )
@@ -327,6 +328,19 @@ func (u ProviderUsage) Available() bool {
 	return u.Primary.Valid || u.Secondary.Valid
 }
 
+// Photo is one picture or video of the photo library. Its contents are shared
+// between snapshots and must not be changed.
+type Photo struct {
+	// Image is the upright picture, or a still of the video.
+	Image image.Image
+	// Clip is a few seconds of the video as an animated WebP; empty for a
+	// picture.
+	Clip []byte
+}
+
+// Available reports whether there is a picture to show.
+func (p Photo) Available() bool { return p.Image != nil }
+
 // Snapshot is the immutable view of all data the renderer needs for one frame.
 // The application loop assembles it from the latest values held in the store.
 // Generated is the time the frame was assembled, not the age of the data: each
@@ -350,6 +364,8 @@ type Snapshot struct {
 	Codex     ProviderUsage
 	// Antigravity holds the Gemini quota group from the Antigravity CLI.
 	Antigravity ProviderUsage
+	// Photo is the picture or video of the photo page.
+	Photo Photo
 }
 
 // CurrencySymbol maps an ISO currency code (Tradernet's RUR included) to the

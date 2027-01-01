@@ -5,7 +5,9 @@
 package divoom
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -150,7 +152,73 @@ type (
 		ReturnCode             int    `json:"ReturnCode"`
 		UseCurrentDisplayClock int    `json:"UseCurrentDisplayClock,omitempty"`
 	}
+	bundlePatchMeta struct {
+		ClockID       int         `json:"ClockId"`
+		Command       string      `json:"Command"`
+		DialAssets    string      `json:"DialAssets"`
+		ItemPatchList []ItemPatch `json:"ItemPatchList"`
+		ReturnCode    int         `json:"ReturnCode"`
+	}
 )
+
+// ItemPatch changes some fields of the dial item at Index, its place in the
+// dial's ItemList.
+type ItemPatch struct {
+	Index int        `json:"index"`
+	Patch ItemFields `json:"patch"`
+}
+
+// ItemFields are the item fields a patch sets: always the geometry, and the
+// text size or the image (a file name inside the Bundle) when given.
+type ItemFields struct {
+	BundleImage string `json:"bundle_image,omitempty"`
+	H           int    `json:"h"`
+	Size        int    `json:"size,omitempty"`
+	W           int    `json:"w"`
+	X           int    `json:"x"`
+	Y           int    `json:"y"`
+}
+
+// Bundle is a dial background together with one image element. The element may
+// be an animated WebP, which the device plays in a loop (an animated background
+// stays still). An item refers to it by Name.
+type Bundle struct {
+	Background []byte
+	Name       string
+	Image      []byte
+}
+
+// archive packs the bundle as the clock_bg.tar.gz the firmware expects.
+func (b Bundle) archive() ([]byte, error) {
+	if err := validateBackground(b.Background); err != nil {
+		return nil, err
+	}
+	if err := validateBackground(b.Image); err != nil { // same formats and limit
+		return nil, fmt.Errorf("bundle element %q: %w", b.Name, err)
+	}
+	var out bytes.Buffer
+	zw, err := gzip.NewWriterLevel(&out, gzip.BestSpeed) // the images are compressed already
+	if err != nil {
+		return nil, fmt.Errorf("start bundle: %w", err)
+	}
+	tw := tar.NewWriter(zw)
+	for _, f := range []struct {
+		name string
+		data []byte
+	}{{"clock_bg.jpg", b.Background}, {b.Name, b.Image}} {
+		h := &tar.Header{Typeflag: tar.TypeReg, Name: f.name, Mode: 0o644, Size: int64(len(f.data)), Format: tar.FormatUSTAR}
+		if err := tw.WriteHeader(h); err != nil {
+			return nil, fmt.Errorf("pack %s: %w", f.name, err)
+		}
+		if _, err := tw.Write(f.data); err != nil {
+			return nil, fmt.Errorf("pack %s: %w", f.name, err)
+		}
+	}
+	if err := errors.Join(tw.Close(), zw.Close()); err != nil {
+		return nil, fmt.Errorf("finish bundle: %w", err)
+	}
+	return out.Bytes(), nil
+}
 
 // Glow modes for AmbientLight.SelectEffect, verified visually on a Times Frame.
 // The firmware silently stores a value outside 0–7 as 0 (bottom-only), so
@@ -362,15 +430,25 @@ func (c *Client) CreateLocalClock(ctx context.Context, name string, items []Cloc
 	if err := validateBackground(background); err != nil {
 		return 0, err
 	}
-	const command = "Device/CreateLocalClock"
-	meta := createMeta{
-		ClockName:  name,
-		Command:    command,
-		DialAssets: "image",
-		ItemIDList: itemIDList,
-		ItemList:   items,
+	meta := createMeta{ClockName: name, DialAssets: "image", ItemIDList: itemIDList, ItemList: items}
+	return c.create(ctx, meta, "clock_bg.jpg", background)
+}
+
+// CreateBundleClock is CreateLocalClock for a dial with an image element: the
+// item that shows it carries the bundle's Name in ImageAddr.
+func (c *Client) CreateBundleClock(ctx context.Context, name string, items []ClockItem, itemIDList []string, b Bundle) (int, error) {
+	file, err := b.archive()
+	if err != nil {
+		return 0, err
 	}
-	raw, err := c.postMultipart(ctx, endpointCreate, meta, boundaryCreate, "clock_bg.jpg", background)
+	meta := createMeta{ClockName: name, DialAssets: "bundle", ItemIDList: itemIDList, ItemList: items}
+	return c.create(ctx, meta, "clock_bg.tar.gz", file)
+}
+
+func (c *Client) create(ctx context.Context, meta createMeta, fileName string, file []byte) (int, error) {
+	const command = "Device/CreateLocalClock"
+	meta.Command = command
+	raw, err := c.postMultipart(ctx, endpointCreate, meta, boundaryCreate, fileName, file)
 	if err != nil {
 		return 0, err
 	}
@@ -423,6 +501,26 @@ func (c *Client) PatchDialBg(ctx context.Context, clockID int, background []byte
 		return err
 	}
 	_, err = parseResponse("Device/PatchLocalClockInfo", raw)
+	return err
+}
+
+// PatchDialBundle replaces the background and the image element of a dial and
+// applies the item patches, one of which names the new image (BundleImage).
+func (c *Client) PatchDialBundle(ctx context.Context, clockID int, b Bundle, patches []ItemPatch) error {
+	const command = "Device/PatchLocalClockInfo"
+	if clockID <= 0 {
+		return fmt.Errorf("%s: invalid clock id %d", command, clockID)
+	}
+	file, err := b.archive()
+	if err != nil {
+		return err
+	}
+	meta := bundlePatchMeta{ClockID: clockID, Command: command, DialAssets: "bundle", ItemPatchList: patches}
+	raw, err := c.postMultipart(ctx, endpointPatch, meta, boundaryPatch, "clock_bg.tar.gz", file)
+	if err != nil {
+		return err
+	}
+	_, err = parseResponse(command, raw)
 	return err
 }
 

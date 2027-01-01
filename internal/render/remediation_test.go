@@ -228,7 +228,8 @@ func TestRenderStates(t *testing.T) {
 	for name, snap := range snaps {
 		for frame := range bodyPages(snap) {
 			start := time.Now()
-			data, err := r.Render(snap, frame)
+			out, err := r.Render(snap, frame)
+			data := out.JPEG
 			if err != nil {
 				t.Fatalf("%s frame %d: %v", name, frame, err)
 			}
@@ -288,7 +289,7 @@ func TestBackgroundCacheIsExactAndIsolated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(a, b) {
+	if !bytes.Equal(a.JPEG, b.JPEG) {
 		t.Error("rendering is not deterministic")
 	}
 
@@ -331,7 +332,7 @@ func TestEncodeJPEGBudget(t *testing.T) {
 	t.Parallel()
 	for _, size := range []int{100, 400, 600, 800} {
 		img := noiseImage(size, uint64(size))
-		got, err := encodeJPEG(img)
+		got, err := encodeJPEG(img, targetJPEGBytes)
 		want := wantEncoding(t, img)
 		if want == nil {
 			if err == nil {
@@ -343,7 +344,7 @@ func TestEncodeJPEGBudget(t *testing.T) {
 			t.Errorf("%dpx: got %d bytes (%v), want %d", size, len(got), err, len(want))
 		}
 	}
-	if _, err := encodeJPEG(noiseImage(1200, 7)); err == nil {
+	if _, err := encodeJPEG(noiseImage(1200, 7), targetJPEGBytes); err == nil {
 		t.Error("an image over the hard limit at every quality was accepted")
 	}
 }

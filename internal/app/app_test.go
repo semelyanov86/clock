@@ -14,6 +14,7 @@ import (
 	"github.com/semelyanov86/clock/internal/config"
 	"github.com/semelyanov86/clock/internal/divoom"
 	"github.com/semelyanov86/clock/internal/model"
+	"github.com/semelyanov86/clock/internal/render"
 )
 
 func testLogger() *slog.Logger {
@@ -37,7 +38,9 @@ func (f fakeUsage) Fetch(context.Context) (model.ProviderUsage, error) {
 
 type fakeRenderer struct{}
 
-func (fakeRenderer) Render(_ model.Snapshot, _ int) ([]byte, error) { return []byte{0xFF, 0xD8}, nil }
+func (fakeRenderer) Render(_ model.Snapshot, _ int) (render.Frame, error) { return testFrame, nil }
+
+var testFrame = render.Frame{JPEG: []byte{0xFF, 0xD8}}
 
 // fakeDevice records every call. It is safe for concurrent use, as Run drives
 // it from the frame loop and the schedulers at once, and it honours ctx like
@@ -68,6 +71,12 @@ type fakeDevice struct {
 	ambientSets    int
 	failAmbientSet int  // return an error on the first N SetAmbientLight calls
 	failAmbientGet bool // GetAmbientLight always fails
+
+	bundleCreates int                // video dials created
+	bundleIDs     []int              // ids of PatchDialBundle calls
+	bundles       []divoom.Bundle    // bundles of creates and patches
+	itemPatches   []divoom.ItemPatch // of the last PatchDialBundle
+	failBundle    bool               // PatchDialBundle fails
 
 	patchDelay   time.Duration // PatchDialBg waits this long (or until ctx ends)
 	currentReads int           // CurrentClockID calls
@@ -183,6 +192,35 @@ func (f *fakeDevice) PatchDialBg(ctx context.Context, clockID int, _ []byte) err
 	f.patchIDs = append(f.patchIDs, clockID)
 	if f.patches <= f.failPatchTimes || clockID == f.failPatchID {
 		return errors.New("simulated upload failure")
+	}
+	return nil
+}
+
+func (f *fakeDevice) CreateBundleClock(ctx context.Context, _ string, items []divoom.ClockItem, _ []string, b divoom.Bundle) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if len(items) != 2 || items[0].ImageAddr != b.Name || items[1].Disp != 4 {
+		return 0, fmt.Errorf("unexpected video dial %+v", items)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.bundleCreates++
+	f.bundles = append(f.bundles, b)
+	return 900, nil
+}
+
+func (f *fakeDevice) PatchDialBundle(ctx context.Context, clockID int, b divoom.Bundle, patches []divoom.ItemPatch) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.bundleIDs = append(f.bundleIDs, clockID)
+	f.bundles = append(f.bundles, b)
+	f.itemPatches = patches
+	if f.failBundle {
+		return errors.New("simulated bundle failure")
 	}
 	return nil
 }

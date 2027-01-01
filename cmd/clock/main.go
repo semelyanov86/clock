@@ -1,7 +1,8 @@
 // Command clock renders an 800×1280 dashboard (clock, weather, Freedom24
-// finance, Firefly III accounts, calendar, news, quote) and pushes it to a
-// Divoom Times Frame over the LAN. It runs the same on a local-network machine
-// and on a remote host that can reach the device (e.g. via a WireGuard tunnel).
+// finance, Firefly III accounts, calendar, news, quote, Immich photos) and
+// pushes it to a Divoom Times Frame over the LAN. It runs the same on a
+// local-network machine and on a remote host that can reach the device (e.g. via
+// a WireGuard tunnel).
 //
 // Modes (mutually exclusive):
 //
@@ -29,10 +30,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"image"
 	"io"
 	"log/slog"
 	"net"
 	"os"
+	"os/exec"
 	"os/signal"
 	"strings"
 	"syscall"
@@ -41,6 +44,7 @@ import (
 	"github.com/semelyanov86/clock/internal/antigravityusage"
 	"github.com/semelyanov86/clock/internal/app"
 	"github.com/semelyanov86/clock/internal/claudeusage"
+	"github.com/semelyanov86/clock/internal/clip"
 	"github.com/semelyanov86/clock/internal/codexusage"
 	"github.com/semelyanov86/clock/internal/config"
 	"github.com/semelyanov86/clock/internal/divoom"
@@ -48,6 +52,7 @@ import (
 	"github.com/semelyanov86/clock/internal/firefly"
 	"github.com/semelyanov86/clock/internal/freedom"
 	"github.com/semelyanov86/clock/internal/hardening"
+	"github.com/semelyanov86/clock/internal/immich"
 	"github.com/semelyanov86/clock/internal/model"
 	"github.com/semelyanov86/clock/internal/render"
 	"github.com/semelyanov86/clock/internal/weather"
@@ -239,6 +244,12 @@ func wire(cfg config.Config, log *slog.Logger, rnd *render.Renderer) app.Deps {
 		log.Info("Firefly III finances page disabled (set FIREFLY_SERVER and FIREFLY_TOKEN to enable)")
 	}
 
+	if cfg.HasImmich() {
+		deps.Photos = newImmichClient(cfg, log)
+	} else {
+		log.Info("photo page disabled (set IMMICH_URL and IMMICH_KEY to enable)")
+	}
+
 	if cfg.HasClaude() {
 		deps.Claude = newClaudeClient(cfg, log)
 		log.Info("Claude usage widget enabled", "credentials", cfg.Claude.CredentialsPath,
@@ -280,6 +291,24 @@ func wire(cfg config.Config, log *slog.Logger, rnd *render.Renderer) app.Deps {
 	deps.Quotes = fr
 	deps.History = fr
 	return deps
+}
+
+// newImmichClient builds the photo source, with videos when they are wanted and
+// ffmpeg is installed.
+func newImmichClient(cfg config.Config, log *slog.Logger) *immich.Client {
+	opts := []immich.Option{immich.WithLogger(log)}
+	videos := cfg.Immich.VideoChance
+	if videos > 0 {
+		if bin, err := exec.LookPath(cfg.Immich.FFmpeg); err != nil {
+			videos = 0
+			log.Warn("ffmpeg not found; the photo page shows pictures only", "binary", cfg.Immich.FFmpeg)
+		} else {
+			opts = append(opts, immich.WithVideos(clip.New(bin), videos,
+				func(size image.Point) image.Point { return render.PhotoBox(size).Size() }))
+		}
+	}
+	log.Info("Immich photo page enabled", "videoPercent", videos, "stays", cfg.Intervals.Photo.String())
+	return immich.New(cfg.Immich.Server, cfg.Immich.Key, 30*time.Second, opts...)
 }
 
 // newClaudeClient builds the Claude-usage client, enabling in-process OAuth
@@ -394,23 +423,23 @@ func runOnce(ctx context.Context, cfg config.Config, log *slog.Logger, opt optio
 		snap = application.Snapshot(time.Now())
 	}
 
-	jpeg, err := rnd.Render(snap, opt.frame)
+	frame, err := rnd.Render(snap, opt.frame)
 	if err != nil {
 		return fmt.Errorf("render: %w", err)
 	}
 	if opt.out != "" {
-		if err := hardening.WriteFileAtomic(opt.out, jpeg, previewPerm); err != nil {
+		if err := hardening.WriteFileAtomic(opt.out, frame.JPEG, previewPerm); err != nil {
 			return fmt.Errorf("write preview: %w", err)
 		}
-		log.Info("wrote preview", "file", opt.out, "bytes", len(jpeg))
+		log.Info("wrote preview", "file", opt.out, "bytes", len(frame.JPEG))
 	}
 	if !opt.push {
 		return nil
 	}
-	if err := app.New(cfg, log, app.Deps{Device: newDevice(cfg)}).PushOnce(ctx, jpeg); err != nil {
+	if err := app.New(cfg, log, app.Deps{Device: newDevice(cfg)}).PushOnce(ctx, frame); err != nil {
 		return fmt.Errorf("push frame: %w", err)
 	}
-	log.Info("frame shown on the device", "bytes", len(jpeg))
+	log.Info("frame shown on the device", "bytes", len(frame.JPEG), "clip", len(frame.Clip))
 	return nil
 }
 

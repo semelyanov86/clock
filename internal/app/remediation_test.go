@@ -132,8 +132,8 @@ func TestCreateRejectsTheIDOfTheOtherDial(t *testing.T) {
 
 type failingRenderer struct{}
 
-func (failingRenderer) Render(model.Snapshot, int) ([]byte, error) {
-	return nil, errors.New("simulated render failure")
+func (failingRenderer) Render(model.Snapshot, int) (render.Frame, error) {
+	return render.Frame{}, errors.New("simulated render failure")
 }
 
 // TestRenderFailureDoesNotPowerCycle pins D06: a local render error says
@@ -690,7 +690,7 @@ func TestPushOnce(t *testing.T) {
 			t.Parallel()
 			dev := &fakeDevice{onScreen: tt.onScreen, failCurrent: tt.failCurrent}
 			cfg := config.Config{Device: config.Device{Timeout: time.Second, ClockID: tt.a, ClockIDAlt: tt.b}}
-			err := New(cfg, testLogger(), Deps{Device: dev}).PushOnce(t.Context(), []byte{0xFF, 0xD8})
+			err := New(cfg, testLogger(), Deps{Device: dev}).PushOnce(t.Context(), testFrame)
 			if !errors.Is(err, tt.wantErr) {
 				t.Fatalf("err = %v, want %v", err, tt.wantErr)
 			}
@@ -704,7 +704,7 @@ func TestPushOnce(t *testing.T) {
 	}
 	dev := &fakeDevice{failPatchID: 555}
 	cfg := config.Config{Device: config.Device{Timeout: time.Second, ClockID: 555}}
-	if err := New(cfg, testLogger(), Deps{Device: dev}).PushOnce(t.Context(), []byte{0xFF, 0xD8}); err == nil {
+	if err := New(cfg, testLogger(), Deps{Device: dev}).PushOnce(t.Context(), testFrame); err == nil {
 		t.Error("failed patch reported as success")
 	}
 }

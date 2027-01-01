@@ -1,6 +1,8 @@
 package model
 
 import (
+	"image"
+	"image/color"
 	"math"
 	"time"
 )
@@ -131,7 +133,31 @@ func SampleSnapshot(now time.Time) Snapshot {
 				Valid:       true,
 			},
 		},
+		Photo: Photo{Image: samplePhoto(960, 640)},
 	}
+}
+
+// samplePhoto paints a simple landscape: a sky with a low sun over two hills.
+func samplePhoto(w, h int) image.Image {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	fw, fh := float64(w), float64(h)
+	for y := range h {
+		for x := range w {
+			fx, fy := float64(x)/fw, float64(y)/fh
+			c := color.RGBA{R: uint8(60 + 180*fy), G: uint8(110 + 70*fy), B: uint8(190 - 60*fy), A: 255}
+			if math.Hypot(float64(x)-0.7*fw, float64(y)-0.42*fh) < 0.07*fh {
+				c = color.RGBA{R: 255, G: 236, B: 170, A: 255}
+			}
+			if fy > 0.62+0.08*math.Sin(fx*5+1) {
+				c = color.RGBA{R: 52, G: 84, B: 92, A: 255}
+			}
+			if fy > 0.78+0.06*math.Sin(fx*7+4) {
+				c = color.RGBA{R: 26, G: 48, B: 46, A: 255}
+			}
+			img.SetRGBA(x, y, c)
+		}
+	}
+	return img
 }
 
 // sampleHistory returns n deterministic daily closes drifting from first to

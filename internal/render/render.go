@@ -31,11 +31,12 @@ const (
 	bodyFinances
 	bodyInfo
 	bodyAILimits
+	bodyPhoto
 )
 
 // bodyPages lists the pages snap rotates through, in order. Portfolio, markets
 // and info are always there; the opt-in pages join once they have data to show
-// — the finances after the markets, the AI limits at the end.
+// — the finances after the markets, the AI limits and the photo at the end.
 func bodyPages(snap model.Snapshot) []bodyPage {
 	pages := []bodyPage{bodyPortfolio, bodyMarkets}
 	if snap.Finances.Available() {
@@ -44,6 +45,9 @@ func bodyPages(snap model.Snapshot) []bodyPage {
 	pages = append(pages, bodyInfo)
 	if hasUsage(snap) {
 		pages = append(pages, bodyAILimits)
+	}
+	if snap.Photo.Available() {
+		pages = append(pages, bodyPhoto)
 	}
 	return pages
 }
@@ -94,17 +98,29 @@ func New(tz string) (*Renderer, error) {
 	return &Renderer{loc: loc, fonts: fonts}, nil
 }
 
-// Render draws one frame and returns it encoded as JPEG. frame advances every
-// push; it selects the body page and cycles news/quote items.
-func (r *Renderer) Render(snap model.Snapshot, frame int) ([]byte, error) {
-	dc := gg.NewContextForRGBA(r.background())
+// Frame is one rendered screen.
+type Frame struct {
+	// JPEG is the complete 800×1280 picture.
+	JPEG []byte
+	// Photo marks the photo page, which has a display time of its own.
+	Photo bool
+	// Clip, on a photo page that shows a video, is the animated WebP to play
+	// over the JPEG in ClipBox. Without it the JPEG shows a still of the video.
+	Clip    []byte
+	ClipBox image.Rectangle
+}
 
-	headerBottom := r.drawHeader(dc, snap)
-
-	body := bodyArea(headerBottom)
-
+// Render draws one frame. frame advances every push; it selects the page and
+// cycles news/quote items.
+func (r *Renderer) Render(snap model.Snapshot, frame int) (Frame, error) {
 	pages := bodyPages(snap)
 	page, turn := rotation(frame, len(pages))
+	if pages[page] == bodyPhoto {
+		return r.photoFrame(snap)
+	}
+
+	dc := gg.NewContextForRGBA(r.background())
+	body := bodyArea(r.drawHeader(dc, snap))
 	switch pages[page] {
 	case bodyPortfolio:
 		r.pagePortfolio(dc, snap, body)
@@ -119,7 +135,8 @@ func (r *Renderer) Render(snap model.Snapshot, frame int) ([]byte, error) {
 	}
 
 	r.drawFooter(dc, snap, page, len(pages))
-	return encodeJPEG(dc.Image())
+	jpeg, err := encodeJPEG(dc.Image(), targetJPEGBytes)
+	return Frame{JPEG: jpeg}, err
 }
 
 // bodyArea is the page area under a header that ends at headerBottom.
@@ -233,19 +250,19 @@ func (r *Renderer) drawFooter(dc *gg.Context, snap model.Snapshot, page, pageCou
 }
 
 // encodeJPEG encodes the frame at the highest quality that fits the soft
-// reliability budget (targetJPEGBytes). If no quality step reaches the budget
+// budget target (see targetJPEGBytes). If no quality step reaches the budget
 // it falls back to the smallest encoding that still fits the hard device limit,
 // erroring only when even the lowest quality overflows that. Two buffers take
 // turns, so no candidate is copied.
-func encodeJPEG(img image.Image) ([]byte, error) {
-	cur := bytes.NewBuffer(make([]byte, 0, targetJPEGBytes+targetJPEGBytes/4))
+func encodeJPEG(img image.Image, target int) ([]byte, error) {
+	cur := bytes.NewBuffer(make([]byte, 0, target+target/4))
 	var best *bytes.Buffer // smallest encoding seen that fits the hard limit
 	for _, q := range []int{92, 88, 82, 75, 68, 60} {
 		cur.Reset()
 		if err := jpeg.Encode(cur, img, &jpeg.Options{Quality: q}); err != nil {
 			return nil, fmt.Errorf("encode jpeg: %w", err)
 		}
-		if cur.Len() <= targetJPEGBytes {
+		if cur.Len() <= target {
 			return cur.Bytes(), nil
 		}
 		if cur.Len() <= maxJPEGBytes {

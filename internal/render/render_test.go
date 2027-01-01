@@ -39,7 +39,8 @@ func TestRenderProducesValidJPEG(t *testing.T) {
 	}
 	for name, snap := range snaps {
 		for frame := range bodyPages(snap) {
-			data, err := r.Render(snap, frame)
+			out, err := r.Render(snap, frame)
+			data := out.JPEG
 			if err != nil {
 				t.Fatalf("%s frame %d: %v", name, frame, err)
 			}

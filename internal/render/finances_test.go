@@ -25,6 +25,8 @@ func TestBodyPages(t *testing.T) {
 		{"usage", model.Snapshot{Claude: usage}, []bodyPage{bodyPortfolio, bodyMarkets, bodyInfo, bodyAILimits}},
 		{"all", model.Snapshot{Finances: finances, Claude: usage},
 			[]bodyPage{bodyPortfolio, bodyMarkets, bodyFinances, bodyInfo, bodyAILimits}},
+		{"photo", model.Snapshot{Claude: usage, Photo: photoOf(4, 3)},
+			[]bodyPage{bodyPortfolio, bodyMarkets, bodyInfo, bodyAILimits, bodyPhoto}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

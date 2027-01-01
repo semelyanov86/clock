@@ -14,6 +14,7 @@ import (
 
 	"github.com/semelyanov86/clock/internal/config"
 	"github.com/semelyanov86/clock/internal/model"
+	"github.com/semelyanov86/clock/internal/render"
 )
 
 // TestUnreadableScreenIsAskedAgain pins the review's D03 finding: a failed read
@@ -130,12 +131,12 @@ type stoppingRenderer struct {
 	cancel  context.CancelFunc
 }
 
-func (r *stoppingRenderer) Render(model.Snapshot, int) ([]byte, error) {
+func (r *stoppingRenderer) Render(model.Snapshot, int) (render.Frame, error) {
 	if r.renders.Add(1) == r.stopAt {
 		r.cancel()
 		time.Sleep(5 * time.Millisecond)
 	}
-	return []byte{0xFF, 0xD8}, nil
+	return testFrame, nil
 }
 
 // TestNoFrameAfterShutdown pins the review's D02/D07 finding: once the

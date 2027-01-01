@@ -52,6 +52,10 @@ type store struct {
 	claude      model.ProviderUsage
 	codex       model.ProviderUsage
 	antigravity model.ProviderUsage
+	// photo is the picture of the photo page; photoUsed is set once it was
+	// shown, which asks for the next one. It never goes stale.
+	photo     model.Photo
+	photoUsed bool
 }
 
 // historyEntry is the last good price history of one ticker.
@@ -201,8 +205,29 @@ func (s *store) setAntigravity(u model.ProviderUsage) {
 	s.mu.Unlock()
 }
 
+func (s *store) setPhoto(p model.Photo) {
+	s.mu.Lock()
+	s.photo, s.photoUsed = p, false
+	s.mu.Unlock()
+}
+
+// usePhoto marks the current photo as shown.
+func (s *store) usePhoto() {
+	s.mu.Lock()
+	s.photoUsed = true
+	s.mu.Unlock()
+}
+
+// needsPhoto reports whether there is no photo waiting to be shown.
+func (s *store) needsPhoto() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.photoUsed || !s.photo.Available()
+}
+
 // snapshot returns an independent copy of the current data for one frame, with
-// every block's Stale flag computed for now.
+// every block's Stale flag computed for now. Only the photo is shared, as it is
+// large and never changed.
 func (s *store) snapshot(now time.Time) model.Snapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -252,6 +277,7 @@ func (s *store) snapshot(now time.Time) model.Snapshot {
 		Claude:      usageAt(s.claude, now, s.limits.claude),
 		Codex:       usageAt(s.codex, now, s.limits.codex),
 		Antigravity: usageAt(s.antigravity, now, s.limits.antigravity),
+		Photo:       s.photo,
 	}
 }
 

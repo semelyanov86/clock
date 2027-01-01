@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image"
 	"io/fs"
 	"log/slog"
 	"math/rand/v2"
@@ -44,6 +45,12 @@ const (
 	// maxScreenOnTimeout caps the compensating "screen on" command; it is tiny
 	// and must fit into the shutdown window even with a long device timeout.
 	maxScreenOnTimeout = 15 * time.Second
+	// photoTimeout bounds fetching one photo, which may include converting a
+	// video.
+	photoTimeout = 2 * time.Minute
+	// photoPoll is how often the app checks whether the last photo was shown
+	// and fetches the next one; it is also the pause after a failure.
+	photoPoll = time.Minute
 	// newsCount is how many headlines are kept for rotation.
 	newsCount = 9
 )
@@ -83,9 +90,14 @@ type UsageSource interface {
 	Fetch(ctx context.Context) (model.ProviderUsage, error)
 }
 
-// Renderer renders a frame to JPEG bytes.
+// PhotoSource picks a random picture or video from the photo library.
+type PhotoSource interface {
+	Random(ctx context.Context) (model.Photo, error)
+}
+
+// Renderer renders one frame.
 type Renderer interface {
-	Render(snap model.Snapshot, frame int) ([]byte, error)
+	Render(snap model.Snapshot, frame int) (render.Frame, error)
 }
 
 // Device is the subset of the divoom client the app needs. The wire format
@@ -95,6 +107,8 @@ type Device interface {
 	Ping(ctx context.Context) error
 	CreateLocalClock(ctx context.Context, name string, items []divoom.ClockItem, itemIDList []string, background []byte) (int, error)
 	PatchDialBg(ctx context.Context, clockID int, background []byte) error
+	CreateBundleClock(ctx context.Context, name string, items []divoom.ClockItem, itemIDList []string, b divoom.Bundle) (int, error)
+	PatchDialBundle(ctx context.Context, clockID int, b divoom.Bundle, patches []divoom.ItemPatch) error
 	SetClockSelect(ctx context.Context, clockID int) error
 	CurrentClockID(ctx context.Context) (int, error)
 	SetBrightness(ctx context.Context, level int) error
@@ -118,6 +132,7 @@ type Deps struct {
 	Claude      UsageSource
 	Codex       UsageSource
 	Antigravity UsageSource
+	Photos      PhotoSource
 	Renderer    Renderer
 	Device      Device
 	// Ready, when set, is called once after the first frame was attempted,
@@ -149,6 +164,13 @@ type App struct {
 	// resync asks the next push to read which dial is on screen before
 	// choosing next: at startup and after a select whose outcome is unknown.
 	resync bool
+	// videoDial is a third dial, with an image element that plays the clips of
+	// the photo page. It is not part of the pair: after it, either dial of the
+	// pair is a real switch. 0 = created on first use.
+	videoDial int
+	// onPhoto is set while the last frame was the photo page, which stays for
+	// Intervals.Photo. Only the frame loop uses it.
+	onPhoto bool
 
 	// Scheduled-write retry policy (brightness, ambient light). Overridable in
 	// tests; the night-time WireGuard tunnel can briefly drop, and a scheduled
@@ -200,6 +222,7 @@ func New(cfg config.Config, log *slog.Logger, deps Deps) *App {
 		deps:              deps,
 		store:             newStore(cfg.Intervals),
 		dials:             [2]int{cfg.Device.ClockID, cfg.Device.ClockIDAlt},
+		videoDial:         cfg.Device.ClockIDVideo,
 		retryInitial:      30 * time.Second,
 		retryMax:          2 * time.Minute,
 		retryDeadline:     10 * time.Minute,
@@ -270,19 +293,18 @@ func (a *App) Run(ctx context.Context) error {
 	// No startup select is needed: every frame ends in a select of the dial it
 	// just wrote, which also brings the dashboard back if the device drifted to
 	// another clock.
-	ticker := time.NewTicker(a.cfg.Intervals.Frame)
-	defer ticker.Stop()
-
-	frame := 0
+	frame, started := 0, time.Now()
 	fails, err := a.pushAndMaybeRecover(runCtx, frame, 0)
 	readyTimer.Stop()
 	a.signalReady(err)
+	timer := time.NewTimer(a.untilNext(started))
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			a.log.Info("shutting down")
 			return nil
-		case <-ticker.C:
+		case <-timer.C:
 			// A tick and the shutdown can be ready together (after a long frame);
 			// select picks at random, so the shutdown is checked again here.
 			if ctx.Err() != nil {
@@ -290,9 +312,21 @@ func (a *App) Run(ctx context.Context) error {
 				return nil
 			}
 			frame++
+			started = time.Now()
 			fails, _ = a.pushAndMaybeRecover(runCtx, frame, fails)
+			timer.Reset(a.untilNext(started))
 		}
 	}
+}
+
+// untilNext is how long the frame whose push began at started stays before the
+// next one is due; the photo page has a shorter time of its own.
+func (a *App) untilNext(started time.Time) time.Duration {
+	stay := a.cfg.Intervals.Frame
+	if a.onPhoto && a.cfg.Intervals.Photo > 0 {
+		stay = a.cfg.Intervals.Photo
+	}
+	return max(0, stay-time.Since(started))
 }
 
 // errFirstFramePending is the readiness status when the first frame has not
@@ -514,25 +548,107 @@ func (a *App) restoreScreen(ctx context.Context) {
 func (a *App) pushFrame(ctx context.Context, frame int) error {
 	start := time.Now()
 	snap := a.store.snapshot(a.now())
-	jpeg, err := a.deps.Renderer.Render(snap, frame)
+	out, err := a.deps.Renderer.Render(snap, frame)
 	if err != nil {
 		a.log.Error("render frame", "frame", frame, "err", err)
 		return &PushError{Stage: stageRender, Err: err}
 	}
+	a.onPhoto = out.Photo
+	if out.Photo {
+		// Used up even when the push fails: a picture the device rejects must not
+		// come back on every turn.
+		a.store.usePhoto()
+	}
 	rendered := time.Now()
-	err = a.show(ctx, jpeg)
+	err = a.showFrame(ctx, out)
 	took := time.Since(start)
 	if err != nil {
 		a.log.Warn("push frame", "frame", frame, "took", took.String(), "err", err)
 		return err
 	}
-	a.log.Debug("frame shown", "frame", frame, "bytes", len(jpeg),
+	a.log.Debug("frame shown", "frame", frame, "bytes", len(out.JPEG), "clip", len(out.Clip),
 		"render", rendered.Sub(start).String(), "device", time.Since(rendered).String())
 	if iv := a.cfg.Intervals.Frame; iv > 0 && took > iv {
 		// The ticker drops the ticks this frame overran; say so.
 		a.log.Warn("frame took longer than the frame interval; ticks were skipped",
 			"took", took.String(), "interval", iv.String())
 	}
+	return nil
+}
+
+// showFrame puts a frame on screen: a video on its own dial, anything else on
+// the off-screen dial of the pair.
+func (a *App) showFrame(ctx context.Context, f render.Frame) error {
+	if len(f.Clip) > 0 {
+		return a.showClip(ctx, f)
+	}
+	return a.show(ctx, f.JPEG)
+}
+
+// clipName is the name of the video element's file inside a bundle.
+const clipName = "clip.webp"
+
+// showClip writes the clip and its still into the video dial and selects it.
+// Another dial is always on screen before it (the photo page is one of several),
+// so the select is a real switch. If it fails, the dial of the pair that is next
+// stays off screen either way, so the pair needs no resync.
+func (a *App) showClip(ctx context.Context, f render.Frame) error {
+	bundle := divoom.Bundle{Background: f.JPEG, Name: clipName, Image: f.Clip}
+	if a.videoDial == 0 {
+		if err := a.createVideoDial(ctx, bundle, f.ClipBox); err != nil {
+			return err
+		}
+	} else {
+		s, b := render.NativeClockSlot(), f.ClipBox
+		pctx, cancel := context.WithTimeout(ctx, a.cfg.Device.Timeout)
+		err := a.deps.Device.PatchDialBundle(pctx, a.videoDial, bundle, []divoom.ItemPatch{
+			{Index: 0, Patch: divoom.ItemFields{BundleImage: clipName, X: b.Min.X, Y: b.Min.Y, W: b.Dx(), H: b.Dy()}},
+			{Index: 1, Patch: divoom.ItemFields{X: s.X, Y: s.Y, W: s.W, H: s.H, Size: s.Size}},
+		})
+		cancel()
+		if err != nil {
+			return &PushError{Stage: stagePatch, ClockID: a.videoDial, Err: err}
+		}
+	}
+	sctx, cancel := context.WithTimeout(ctx, a.cfg.Device.Timeout)
+	defer cancel()
+	if err := a.deps.Device.SetClockSelect(sctx, a.videoDial); err != nil {
+		return &PushError{Stage: stageSelect, ClockID: a.videoDial, Err: err}
+	}
+	return nil
+}
+
+// createVideoDial creates the video dial: the clip as an image element under
+// the native clock.
+func (a *App) createVideoDial(ctx context.Context, bundle divoom.Bundle, box image.Rectangle) error {
+	items := append([]divoom.ClockItem{{
+		ItemID:    "clip",
+		Disp:      13, // NET_PIC, the image slot that animates a WebP
+		X:         box.Min.X,
+		Y:         box.Min.Y,
+		W:         box.Dx(),
+		H:         box.Dy(),
+		Font:      a.cfg.Device.ClockFont, // unused, but must be a valid id
+		Alig:      4,
+		Color1:    "#FFFFFF",
+		Color2:    "#000000",
+		ImageAddr: clipName,
+		Transp:    100,
+		Hier:      1,
+	}}, a.clockItems()...)
+	const name = "Clock Video"
+	cctx, cancel := context.WithTimeout(ctx, a.cfg.Device.Timeout)
+	defer cancel()
+	id, err := a.deps.Device.CreateBundleClock(cctx, name, items, []string{"clip", "time_main"}, bundle)
+	if err != nil {
+		return &PushError{Stage: stageCreate, Err: err}
+	}
+	if id == a.dials[0] || id == a.dials[1] {
+		return &PushError{Stage: stageCreate, ClockID: id, Err: errors.New("device returned the id of a dashboard dial")}
+	}
+	a.videoDial = id
+	a.log.Info("created local clock", "clockId", id, "name", name,
+		"hint", "pin it via DIVOOM_CLOCK_ID_VIDEO to reuse across restarts")
 	return nil
 }
 
@@ -646,8 +762,13 @@ var ErrRedrawUnconfirmed = errors.New("redraw unconfirmed")
 // service does). With only DIVOOM_CLOCK_ID pinned it writes that dial and
 // reports ErrRedrawUnconfirmed when that dial is already on screen, instead of
 // creating a second dial on every run. A failed read of the dial on screen
-// also ends in ErrRedrawUnconfirmed, after the frame was written.
-func (a *App) PushOnce(ctx context.Context, jpeg []byte) error {
+// also ends in ErrRedrawUnconfirmed, after the frame was written. A video goes
+// to the video dial, which is created when it is not pinned.
+func (a *App) PushOnce(ctx context.Context, f render.Frame) error {
+	if len(f.Clip) > 0 {
+		return a.pushClipOnce(ctx, f)
+	}
+	jpeg := f.JPEG
 	if a.dials[0] == 0 {
 		// Nothing pinned (config rejects a lone DIVOOM_CLOCK_ID_B): the new dial
 		// is created and selected, which is always a real switch.
@@ -673,6 +794,27 @@ func (a *App) PushOnce(ctx context.Context, jpeg []byte) error {
 		return fmt.Errorf("%w: could not read the dial on screen: %w", ErrRedrawUnconfirmed, readErr)
 	case single && cur == a.dials[0]:
 		return fmt.Errorf("%w: frame written to the dial on screen; pin DIVOOM_CLOCK_ID_B for a second dial", ErrRedrawUnconfirmed)
+	}
+	return nil
+}
+
+// pushClipOnce is PushOnce for a video. There is one video dial, so a run while
+// it is on screen cannot make the device redraw it.
+func (a *App) pushClipOnce(ctx context.Context, f render.Frame) error {
+	created := a.videoDial == 0
+	cctx, cancel := context.WithTimeout(ctx, a.cfg.Device.Timeout)
+	cur, readErr := a.deps.Device.CurrentClockID(cctx)
+	cancel()
+	if err := a.showClip(ctx, f); err != nil {
+		return err
+	}
+	switch {
+	case created:
+		return nil
+	case readErr != nil:
+		return fmt.Errorf("%w: could not read the dial on screen: %w", ErrRedrawUnconfirmed, readErr)
+	case cur == a.videoDial:
+		return fmt.Errorf("%w: the video dial was already on screen", ErrRedrawUnconfirmed)
 	}
 	return nil
 }
@@ -726,6 +868,7 @@ func (a *App) fetchers() []struct {
 		{iv.Claude, a.doClaude},
 		{iv.Codex, a.doCodex},
 		{iv.Antigravity, a.doAntigravity},
+		{photoPoll, a.doPhoto},
 	}
 }
 
@@ -1062,6 +1205,22 @@ func (a *App) doCodex(ctx context.Context) {
 
 func (a *App) doAntigravity(ctx context.Context) {
 	a.doUsage(ctx, "antigravity", a.deps.Antigravity, srcAntigravity, a.store.setAntigravity)
+}
+
+// doPhoto fetches the next photo once the current one was shown. After a failure
+// the old one stays in the rotation.
+func (a *App) doPhoto(ctx context.Context) {
+	if a.deps.Photos == nil || !a.store.needsPhoto() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, photoTimeout)
+	defer cancel()
+	p, err := a.deps.Photos.Random(ctx)
+	if err != nil {
+		a.log.Warn("fetch photo", "err", err)
+		return
+	}
+	a.store.setPhoto(p)
 }
 
 func (a *App) doUsage(ctx context.Context, name string, src UsageSource, id source, set func(model.ProviderUsage)) {

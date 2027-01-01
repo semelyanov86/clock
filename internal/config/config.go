@@ -22,6 +22,7 @@ type Config struct {
 	Device      Device
 	Freedom     Freedom
 	Firefly     Firefly
+	Immich      Immich
 	Favqs       Favqs
 	Weather     Weather
 	Claude      Claude
@@ -92,7 +93,10 @@ type Device struct {
 	// Negative values and two equal positive ids are rejected at load.
 	ClockID    int
 	ClockIDAlt int
-	ClockFont  int // device font id for the native disp 4 clock layer
+	// ClockIDVideo is the dial that plays the videos of the photo page; 0 makes
+	// the service create it with the first video.
+	ClockIDVideo int
+	ClockFont    int // device font id for the native disp 4 clock layer
 }
 
 // Freedom holds the Tradernet API key pair and the instrument symbols. Every
@@ -120,6 +124,17 @@ type Firefly struct {
 	Token  string // personal access token
 	// ExcludeAccounts are the names of asset accounts the page leaves out.
 	ExcludeAccounts []string
+}
+
+// Immich holds the optional Immich connection behind the photo page. Server and
+// Key are set together; without them the page is left out.
+type Immich struct {
+	Server string // base URL
+	Key    string // API key with asset.read and asset.view
+	// VideoChance is the percent chance (0–100) that a pick is a video instead of
+	// a picture. Videos need FFmpeg; without it only pictures are shown.
+	VideoChance int
+	FFmpeg      string // ffmpeg binary
 }
 
 // Favqs holds the favqs.com API token.
@@ -175,7 +190,9 @@ type Antigravity struct {
 
 // Intervals controls refresh cadence and frame rotation.
 type Intervals struct {
-	Frame     time.Duration
+	Frame time.Duration
+	// Photo is how long the photo page stays, instead of Frame.
+	Photo     time.Duration
 	Weather   time.Duration
 	Markets   time.Duration
 	Portfolio time.Duration
@@ -195,6 +212,9 @@ func (c Config) HasFreedom() bool { return c.Freedom.PublicKey != "" && c.Freedo
 
 // HasFirefly reports whether the Firefly III server and token are present.
 func (c Config) HasFirefly() bool { return c.Firefly.Server != "" && c.Firefly.Token != "" }
+
+// HasImmich reports whether the Immich server and API key are present.
+func (c Config) HasImmich() bool { return c.Immich.Server != "" && c.Immich.Key != "" }
 
 // HasFavqs reports whether a favqs token is present.
 func (c Config) HasFavqs() bool { return c.Favqs.Token != "" }
@@ -249,12 +269,13 @@ func LoadFrom(lookup LookupFunc) (Config, error) {
 
 	c := Config{
 		Device: Device{
-			Host:       e.str("DIVOOM_DEVICE_HOST", "192.168.178.45"),
-			Port:       geti("DIVOOM_DEVICE_PORT", 9000),
-			Timeout:    time.Duration(geti("DIVOOM_TIMEOUT_MS", 45000)) * time.Millisecond,
-			ClockID:    geti("DIVOOM_CLOCK_ID", 0),
-			ClockIDAlt: geti("DIVOOM_CLOCK_ID_B", 0),
-			ClockFont:  geti("DIVOOM_CLOCK_FONT", 24),
+			Host:         e.str("DIVOOM_DEVICE_HOST", "192.168.178.45"),
+			Port:         geti("DIVOOM_DEVICE_PORT", 9000),
+			Timeout:      time.Duration(geti("DIVOOM_TIMEOUT_MS", 45000)) * time.Millisecond,
+			ClockID:      geti("DIVOOM_CLOCK_ID", 0),
+			ClockIDAlt:   geti("DIVOOM_CLOCK_ID_B", 0),
+			ClockIDVideo: geti("DIVOOM_CLOCK_ID_VIDEO", 0),
+			ClockFont:    geti("DIVOOM_CLOCK_FONT", 24),
 		},
 		Freedom: Freedom{
 			APIURL:       e.str("FREEDOM_API_URL", "https://tradernet.com/api"),
@@ -271,6 +292,12 @@ func LoadFrom(lookup LookupFunc) (Config, error) {
 			Token:  e.str("FIREFLY_TOKEN", ""),
 			// raw: set but empty means "show every account".
 			ExcludeAccounts: splitList(e.raw("FIREFLY_EXCLUDE_ACCOUNTS", defaultFireflyExclude)),
+		},
+		Immich: Immich{
+			Server:      e.str("IMMICH_URL", ""),
+			Key:         e.str("IMMICH_KEY", ""),
+			VideoChance: geti("IMMICH_VIDEO_CHANCE", 30),
+			FFmpeg:      e.str("FFMPEG_BIN", "ffmpeg"),
 		},
 		Favqs: Favqs{Token: e.str("FAVQS_API_TOKEN", "")},
 		Weather: Weather{
@@ -326,6 +353,8 @@ func LoadFrom(lookup LookupFunc) (Config, error) {
 		LogLevel: e.str("LOG_LEVEL", "info"),
 		StateDir: e.str("CLOCK_STATE_DIR", firstPath(e.str("STATE_DIRECTORY", ""))),
 	}
+	// The photo page stays a little shorter than the others unless told otherwise.
+	c.Intervals.Photo = getd("IMMICH_FRAME_INTERVAL", c.Intervals.Frame*2/3)
 	// Variables of the retired Freedom24 login/password session.
 	for _, key := range [...]string{"FREEDOM_LOGIN", "FREEDOM_PASSWORD", "FREEDOM_USER_ID", "FREEDOM_VIEW_ONLY"} {
 		if _, set := lookup(key); set {
@@ -361,6 +390,9 @@ func (c Config) validate() []error {
 	// make the service create a dial for A while B may be the one on screen.
 	add(c.Device.ClockIDAlt == 0 || c.Device.ClockID != 0,
 		"DIVOOM_CLOCK_ID_B is set but DIVOOM_CLOCK_ID is not; pin DIVOOM_CLOCK_ID first")
+	add(c.Device.ClockIDVideo >= 0, fmt.Sprintf("DIVOOM_CLOCK_ID_VIDEO must be >= 0 (0 = create with the first video), got %d", c.Device.ClockIDVideo))
+	add(c.Device.ClockIDVideo == 0 || (c.Device.ClockIDVideo != c.Device.ClockID && c.Device.ClockIDVideo != c.Device.ClockIDAlt),
+		"DIVOOM_CLOCK_ID_VIDEO must differ from DIVOOM_CLOCK_ID and DIVOOM_CLOCK_ID_B")
 	// The markets page has a fixed number of cards; extra symbols would be
 	// fetched every round and never shown.
 	add(c.StateDir == "" || filepath.IsAbs(c.StateDir),
@@ -374,6 +406,7 @@ func (c Config) validate() []error {
 
 	for name, d := range map[string]time.Duration{
 		"FRAME_INTERVAL":             c.Intervals.Frame,
+		"IMMICH_FRAME_INTERVAL":      c.Intervals.Photo,
 		"WEATHER_INTERVAL":           c.Intervals.Weather,
 		"MARKETS_INTERVAL":           c.Intervals.Markets,
 		"PORTFOLIO_INTERVAL":         c.Intervals.Portfolio,
@@ -413,6 +446,15 @@ func (c Config) validate() []error {
 			errs = append(errs, fmt.Errorf("invalid FIREFLY_SERVER: %w", err))
 		}
 	}
+	add((c.Immich.Server == "") == (c.Immich.Key == ""),
+		"IMMICH_URL and IMMICH_KEY must be set together")
+	if c.Immich.Server != "" {
+		if err := hardening.CheckExternalURL(c.Immich.Server); err != nil {
+			errs = append(errs, fmt.Errorf("invalid IMMICH_URL: %w", err))
+		}
+	}
+	add(c.Immich.VideoChance >= 0 && c.Immich.VideoChance <= 100,
+		fmt.Sprintf("IMMICH_VIDEO_CHANCE out of range: %d (0-100)", c.Immich.VideoChance))
 	if c.Claude.Enabled {
 		add(c.Claude.CredentialsPath != "", "CLAUDE_CREDENTIALS_PATH must not be empty when CLAUDE_USAGE_ENABLED=true (could not resolve a default; set it explicitly)")
 		add(c.Claude.Model != "", "CLAUDE_USAGE_MODEL must not be empty when CLAUDE_USAGE_ENABLED=true")
