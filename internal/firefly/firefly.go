@@ -159,7 +159,7 @@ func (c *Client) summary(ctx context.Context, p model.Period, currency string) (
 }
 
 // accounts reads the active asset accounts in the server's order, without the
-// excluded ones, with their change over the period p — the "balance
+// excluded ones, with their change over the month of p — the "balance
 // difference" column of the Firefly III accounts page. It also returns the
 // code of the server's primary currency.
 func (c *Client) accounts(ctx context.Context, p model.Period) ([]model.Account, string, error) {
@@ -168,13 +168,16 @@ func (c *Client) accounts(ctx context.Context, p model.Period) ([]model.Account,
 			Attributes accountAttributes `json:"attributes"`
 		} `json:"data"`
 	}
+	// The range always runs to the end of the month: the endpoint rejects one
+	// that starts and ends on the same day (422), as "up to today" does on the 1st.
+	end := p.From.AddDate(0, 1, -1)
 	err := c.get(ctx, "accounts", url.Values{
 		"type":  {"asset"},
 		"limit": {strconv.Itoa(accountsPageSize)},
 		// balance_difference counts from the end of the day before start, so the
 		// first day's transactions are part of the change.
 		"start": {p.From.Format(dateLayout)},
-		"end":   {p.To.Format(dateLayout)},
+		"end":   {end.Format(dateLayout)},
 	}, &answer)
 	if err != nil {
 		return nil, "", err

@@ -48,6 +48,10 @@ func fakeServer(t *testing.T, answers map[string]string) (*httptest.Server, func
 		mu.Lock()
 		seen = append(seen, r.URL.Path+"?"+r.URL.RawQuery)
 		mu.Unlock()
+		if q := r.URL.Query(); strings.HasSuffix(r.URL.Path, "/accounts") && q.Get("start") >= q.Get("end") {
+			http.Error(w, "start must be before end", http.StatusUnprocessableEntity)
+			return
+		}
 		key := strings.TrimPrefix(r.URL.Path, "/api/v1/") + " " + r.URL.Query().Get("start")
 		body, ok := answers[key]
 		if !ok {
@@ -133,9 +137,40 @@ func TestFetch(t *testing.T) {
 
 	queries := strings.Join(seen(), "\n")
 	for _, q := range []string{
-		"/api/v1/accounts?end=2026-12-22&limit=100&start=2026-12-01&type=asset",
+		"/api/v1/accounts?end=2026-12-31&limit=100&start=2026-12-01&type=asset",
 		"/api/v1/summary/basic?end=2026-12-22&start=2026-12-01",
 		"/api/v1/summary/basic?end=2026-11-22&start=2026-11-01",
+	} {
+		if !strings.Contains(queries, q) {
+			t.Errorf("missing request %s in\n%s", q, queries)
+		}
+	}
+}
+
+// The accounts endpoint answers 422 when start and end are the same day, which
+// is what the month so far looks like on the 1st; the summary accepts it.
+func TestFetchOnFirstOfMonth(t *testing.T) {
+	t.Parallel()
+	srv, seen := fakeServer(t, map[string]string{
+		"accounts 2027-01-01":      accountsJSON,
+		"summary/basic 2027-01-01": summaryNow,
+		"summary/basic 2026-12-01": summaryPrev,
+	})
+	c := New(srv.URL, "secret-token", 5*time.Second)
+	c.now = at("2027-01-01T12:00:00Z")
+
+	f, err := c.Fetch(t.Context())
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if got := f.Month.To.Format(dateLayout); got != "2027-01-01" {
+		t.Errorf("month ends on %s, want today", got)
+	}
+	queries := strings.Join(seen(), "\n")
+	for _, q := range []string{
+		"/api/v1/accounts?end=2027-01-31&limit=100&start=2027-01-01&type=asset",
+		"/api/v1/summary/basic?end=2027-01-01&start=2027-01-01",
+		"/api/v1/summary/basic?end=2026-12-01&start=2026-12-01",
 	} {
 		if !strings.Contains(queries, q) {
 			t.Errorf("missing request %s in\n%s", q, queries)
