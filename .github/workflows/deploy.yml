@@ -23,6 +23,9 @@ jobs:
   deploy:
     needs: verify
     runs-on: ubuntu-latest
+    # Deploys queue, so a stuck one would block the rest for GitHub's default
+    # 6 hours. The server-side swap is detached and finishes on its own.
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -47,14 +50,18 @@ jobs:
           printf '%s\n' "$SSH_KEY" > ~/.ssh/id_ed25519
           chmod 600 ~/.ssh/id_ed25519
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
-          remote() { ssh -i ~/.ssh/id_ed25519 -o StrictHostKeyChecking=yes -o ConnectTimeout=20 "$DEPLOY_USER@$HOST" "$@"; }
+          # ServerAlive*: give up on a dead connection after about 30 seconds; the
+          # status loop below then simply asks again.
+          opts=(-i ~/.ssh/id_ed25519 -o StrictHostKeyChecking=yes -o ConnectTimeout=20
+            -o ServerAliveInterval=10 -o ServerAliveCountMax=3)
+          remote() { ssh "${opts[@]}" "$DEPLOY_USER@$HOST" "$@"; }
           dir=/var/www/clock/current
 
           # Upload beside the live binary; deploy/remote-swap.sh does the swap,
           # the health check and the rollback to the last verified release.
-          scp -i ~/.ssh/id_ed25519 -o StrictHostKeyChecking=yes \
+          scp "${opts[@]}" \
             bin/clock-linux-amd64 "$DEPLOY_USER@$HOST:$dir/clock.new"
-          scp -i ~/.ssh/id_ed25519 -o StrictHostKeyChecking=yes \
+          scp "${opts[@]}" \
             deploy/remote-swap.sh "$DEPLOY_USER@$HOST:$dir/remote-swap.sh"
 
           # Detached from this SSH session: a dropped connection cannot stop
